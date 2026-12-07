@@ -30,3 +30,6 @@ __pycache__/
 *.mpp-bak*
 *.pyc
 *.pyo
+
+# Generated live camera frames
+/web/camera-live/
