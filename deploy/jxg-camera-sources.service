@@ -1,0 +1,16 @@
+[Unit]
+Description=JXG Web USB and IP camera capture
+After=network.target
+
+[Service]
+User=jinjiao
+SupplementaryGroups=video
+WorkingDirectory=/home/jinjiao/ros2_ws/src/jxg_web_server
+ExecStart=/usr/bin/python3 scripts/camera_sources.py --config config/camera_sources.json --output web/camera-live --ffmpeg /home/jinjiao/micromamba/envs/ros/bin/ffmpeg
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

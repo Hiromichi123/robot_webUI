@@ -1,0 +1,18 @@
+[Unit]
+Description=JXG USB camera WHIP publisher
+Wants=network-online.target jxg-camera-sources.service
+After=network-online.target jxg-camera-sources.service
+ConditionPathExists=/home/jinjiao/.config/jxg-cloud-camera.env
+
+[Service]
+User=jinjiao
+SupplementaryGroups=audio
+Environment=ALSA_CONFIG_DIR=/usr/share/alsa
+Environment=ALSA_CONFIG_PATH=/usr/share/alsa/alsa.conf
+Environment=ALSA_PLUGIN_DIR=/usr/lib/aarch64-linux-gnu/alsa-lib
+EnvironmentFile=/home/jinjiao/.config/jxg-cloud-camera.env
+WorkingDirectory=/home/jinjiao/ros2_ws/src/jxg_web_server
+ExecStart=/usr/bin/python3 scripts/cloud_camera.py
+Restart=on-failure
+RestartSec=5
+UMask=0077

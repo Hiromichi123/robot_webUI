@@ -1,0 +1,20 @@
+[Unit]
+Description=JXG unified brain web console
+After=network-online.target jxg-web.service
+Wants=network-online.target jxg-web.service
+
+[Service]
+Type=simple
+User=jinjiao
+Group=jinjiao
+Environment=HOME=%h
+WorkingDirectory=%h/ros2_ws/src/jxg_web_server
+ExecStart=/bin/bash %h/ros2_ws/src/jxg_web_server/scripts/start_web.sh
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=15
+CPUAffinity=0 1 2 3
+
+[Install]
+WantedBy=multi-user.target

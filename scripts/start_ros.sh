@@ -1,0 +1,2 @@
+#!/bin/bash
+curl -s -X POST -H 'Content-Type: application/json' -d '{"target":"ros"}' "http://127.0.0.1:${JXG_WEB_PORT:-8088}/api/debug/start" > "${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}/start_ros.log" 2>&1

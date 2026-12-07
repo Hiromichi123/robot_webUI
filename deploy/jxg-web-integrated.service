@@ -1,0 +1,16 @@
+[Unit]
+Description=JXG C++ Web with JT16 integration
+After=network.target rosbridge-websocket.service jxg-yolo-integrated.service
+Wants=jxg-yolo-integrated.service
+
+[Service]
+User=jinjiao
+WorkingDirectory=/home/jinjiao/ros2_ws/src/jxg_web_server
+EnvironmentFile=/home/jinjiao/.config/jxg-web-integrated.env
+ExecStart=/home/jinjiao/ros2_ws/src/jxg_web_server/scripts/start_kickpi_jt16.sh
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target

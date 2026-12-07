@@ -1,0 +1,29 @@
+# 独立 Web 上位机进程:与 rl_real_JXG 解耦,重启控制程序时
+# 浏览器连接 / WebSSH 会话 / 实时日志流均不中断。
+# ROS2 话题桥经 DDS(UDP-only)与 rl_real 通信,同机 domain 0。
+
+[Unit]
+Description=JXG standalone web console (web_server, ROS2<->WS/HTTP bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jinjiao
+Group=jinjiao
+WorkingDirectory=%h/ros2_ws/src/jxg_web_server
+ExecStart=%h/ros2_ws/src/jxg_web_server/scripts/start_web.sh
+EnvironmentFile=-%h/ros2_ws/src/jxg_web_server/scripts/web_env.conf
+Restart=always
+RestartSec=2
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Nice=-5
+# 锁定小核 CPU0-3(A53):大核预留给 rl_real_JXG 实时控制环,
+# 避免 web 的 FastDDS/HTTP 线程在大核上抢占,增加控制环调度抖动。
+# 目标机核数/大小核布局不同时按实际调整(或删除此行)。
+CPUAffinity=0 1 2 3
+
+[Install]
+WantedBy=multi-user.target

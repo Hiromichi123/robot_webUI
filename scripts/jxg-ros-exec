@@ -1,0 +1,21 @@
+#!/bin/bash
+# ============================================================
+# jxg-ros-exec · 进入 ROS(ros/jazzy) 环境并执行命令，不依赖 micromamba
+#   用法: jxg-ros-exec <命令...>
+# 环境由 ~/jxg-ros-env.sh 静态快照提供（可用 JXG_ROS_ENV 覆盖）。
+# 快照缺失时自动回退到 micromamba，保证不会把服务卡死。
+# ============================================================
+set -u
+_JXG_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JXG_ENV="${JXG_ENV:-$_JXG_SELF_DIR/jxg.env}"
+# shellcheck disable=SC1090
+[ -r "$JXG_ENV" ] && . "$JXG_ENV"
+ENV_FILE="${JXG_ROS_ENV:-$JXG_SCRIPTS/jxg-ros-env.sh}"
+if [ -r "$ENV_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+else
+    echo "[jxg-ros-exec] 环境快照缺失: $ENV_FILE，回退 micromamba" >&2
+    exec "$HOME/.local/bin/micromamba" run -n ros "$@"
+fi
+exec "$@"

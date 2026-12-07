@@ -1,0 +1,32 @@
+# 构建产物
+build/
+bin/
+local_build/
+cmake_build/
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+
+# Python 缓存
+__pycache__/
+
+# 日志
+*.log
+
+# 编辑器/临时文件
+*.swp
+*.bak
+.DS_Store
+
+# Board runtime state and credentials
+/data/
+/config/platform_auth
+/config/device.json
+/config/device.json.mode
+/scripts/web_env.conf
+# Local repair snapshots and caches
+*.bak*
+*.diagbak
+*.mpp-bak*
+*.pyc
+*.pyo
