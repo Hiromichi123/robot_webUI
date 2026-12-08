@@ -17,7 +17,7 @@ function validateConfig(config, fields) {
     const specs = fields.filter(field => field.group === group), values = config[group];
     return object(values) && Object.keys(values).sort().join() === specs.map(f => f.name).sort().join() &&
       specs.every(f => f.type === 'boolean' ? typeof values[f.name] === 'boolean' :
-        Number.isFinite(values[f.name]) && values[f.name] >= f.min && values[f.name] <= f.max);
+        Number.isFinite(values[f.name]) && values[f.name] >= f.min && values[f.name] <= f.max && (f.type !== 'integer' || Number.isInteger(values[f.name])));
   });
 }
 
@@ -29,7 +29,7 @@ function validateDocument(doc) {
     const key = `${f.group}.${f.name}`;
     if (!['control', 'perception'].includes(f.group) || !/^[a-z][a-z0-9_]*$/.test(f.name) || keys.has(key) ||
         typeof f.label !== 'string' || typeof f.unit !== 'string' || typeof f.description !== 'string' ||
-        typeof f.advanced !== 'boolean' || !['number','boolean'].includes(f.type || 'number') || ![f.min, f.max, f.step].every(Number.isFinite) ||
+        typeof f.advanced !== 'boolean' || !['number','integer','boolean'].includes(f.type || 'number') || ![f.min, f.max, f.step].every(Number.isFinite) ||
         f.min >= f.max || f.step <= 0 || f.step > f.max - f.min) throw new Error('参数描述无效');
     keys.add(key);
   }
@@ -71,7 +71,7 @@ export class AvoidanceClient {
     const controller = new AbortController();
     let timer;
     const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => { controller.abort(); reject(new Error('请求超时')); }, 5000);
+      timer = setTimeout(() => { controller.abort(); reject(new Error('请求超时')); }, body?.action === 'apply' ? 50000 : 5000);
     });
     try {
       return await Promise.race([timeout, (async () => {
@@ -120,7 +120,7 @@ export class AvoidanceClient {
       if (manual) this.unknown = false;
       if (!this.unknown) this.error = '';
       if (!this.unknown) this.message = this.conflict() ? '保存配置已被其他页面修改；草稿已保留，请撤销后重新编辑。' :
-        this.dirty ? '有未保存修改；当前运行配置不受影响。' : '已读取保存配置；保存后下次启动相关链路生效。';
+        this.dirty ? '有未保存修改；当前运行配置不受影响。' : '已读取保存配置；保存后点击“应用已保存参数”生效。';
       this.notify();
       return true;
     } catch (error) {
@@ -161,7 +161,7 @@ export class AvoidanceClient {
     if (!spec) return false;
     const key = `${group}.${name}`;
     const value = spec.type === 'boolean' ? raw : typeof raw === 'string' && !raw.trim() ? NaN : Number(raw);
-    if (spec.type === 'boolean' ? typeof value !== 'boolean' : !Number.isFinite(value) || value < spec.min || value > spec.max) {
+    if (spec.type === 'boolean' ? typeof value !== 'boolean' : !Number.isFinite(value) || value < spec.min || value > spec.max || (spec.type === 'integer' && !Number.isInteger(value))) {
       this.invalid.add(key); this.dirty = true; this.notify(); return false;
     }
     this.invalid.delete(key);
@@ -181,10 +181,19 @@ export class AvoidanceClient {
   conflict() { return this.doc && this.baseRevision !== this.doc.revision && this.dirty; }
   validationError() {
     const c=this.draft?.control;
-    return c && c.hard_margin > c.margin ? '硬保护距离不得大于期望缓冲间距。' : '';
+    if(c && c.hard_margin>c.margin)return '硬保护距离不得大于期望缓冲间距。';
+    const p=this.draft?.perception;
+    if(this.doc?.backend==='jt16' && p) {
+      if(!(p.floor_tolerance<p.obstacle_min_height && p.obstacle_min_height<p.obstacle_max_height))return '地面容差、最低障碍、最高障碍须递增。';
+      if(!(p.max_pose_gap_s<=p.max_observation_age_s && p.max_observation_age_s<=c.map_timeout_s))return '位姿插值间隔≤观测年龄≤地图超时。';
+      if(p.max_range_m>p.width*p.resolution/2-p.resolution)return '感知距离超出栅格范围。';
+      if(!(p.min_range_m<p.max_range_m && p.max_range_m<=p.max_return_range_m))return '近点半径须小于感知距离，回波距离不得小于感知距离。';
+      if(p.self_min_z>=p.self_max_z)return '自车过滤最低高度须低于最高高度。';
+    }
+    return '';
   }
   canSave() { return !!this.doc && this.dirty && !this.invalid.size && !this.saving && !this.unknown &&
-    !this.conflict() && validateConfig(this.draft, this.doc.fields); }
+    !this.conflict() && !this.validationError() && validateConfig(this.draft, this.doc.fields); }
 
   async save() {
     if (!this.canSave()) return false;
@@ -197,7 +206,7 @@ export class AvoidanceClient {
     try {
       this.doc = await this.request('POST', { expected_revision: this.baseRevision, config: clone(this.draft) });
       this.resetDraft();
-      this.message = '配置已保存；下次启动相关链路生效，当前运行配置未改变。';
+      this.message = '配置已保存；点击“应用已保存参数”生效，当前运行配置未改变。';
       return true;
     } catch (error) {
       if (error.status >= 400 && error.status < 500) {
@@ -209,6 +218,20 @@ export class AvoidanceClient {
       this.message = '草稿已保留；保存不代表运行配置已生效。';
       return false;
     } finally { this.saving = false; this.notify(); }
+  }
+
+  async apply() {
+    if (!this.doc || this.dirty || this.saving || this.loading) return false;
+    if (!window.confirm('应用参数会停车并结束当前任务，重启避障与导航节点并重建导航原点。SLAM和地图录制继续运行。是否继续？')) return false;
+    this.saving=true; this.message='正在停车并应用避障参数…'; this.error='';this.notify();
+    try {
+      this.doc=await this.request('POST',{action:'apply',expected_revision:this.doc.revision});
+      this.resetDraft();
+      if (!this.doc.runtime || this.doc.runtime.revision!==this.doc.revision) throw Error('启动参数尚未同步，请重新读取');
+      this.message='已应用；请等待避障地图恢复，可直接再次执行已保存任务。';
+      return true;
+    } catch(error) {this.error='应用未确认：'+error.message;return false;}
+    finally {this.saving=false;this.notify();}
   }
 
   connect(ros) {
@@ -249,11 +272,20 @@ export class AvoidanceClient {
   }
 
   current(key) {
+    if (this.doc?.backend==='jt16' && this.doc.runtime)
+      return {config:this.doc.runtime.config,revision:this.doc.runtime.revision,mode:'enforce'};
     const entry = this.runtime[key];
     return this.active && this.ros && entry && this.clock() - entry.received < 3000 ? entry.value : null;
   }
 
   runtimeText() {
+    if (this.doc?.backend==='jt16') {
+      const r=this.doc.runtime;
+      const observed=this.runtime.perception;
+      const live=observed && this.clock()-observed.received<3000 ? observed.value : null;
+      return (r ? '导航运行参数：'+(r.revision===this.doc.revision?'与保存值一致。':'与保存值不同，待应用。') : '导航运行参数未同步或节点未启动。')+
+        (live ? ' 感知：'+(live.valid?'地图有效':'地图未就绪')+'（'+live.reason+'）' : ' 感知心跳未同步。');
+    }
     const control = this.current('control'), perception = this.current('perception');
     if (!control) return '当前运行状态：未知（未连接、未启动、心跳过期或协议不兼容；旧链路需重启）。';
     const mode = `当前模式：${MODES[control.mode]}；控制配置版本 ${control.revision}。`;
@@ -274,6 +306,7 @@ export class AvoidanceClient {
   }
 
   savedText() {
+    if (this.doc?.backend==='jt16') return 'JT16 差速底盘 · '+(this.doc.saved?'已保存':'尚未保存（使用当前默认值）')+' · 参数版本 '+this.doc.revision.slice(0,12)+(this.dirty?' · 有未保存修改':'');
     if (!this.doc) return '已保存配置：未知';
     const control = this.current('control'), perception = this.current('perception');
     const matching = control && control.revision === this.doc.revision && control.mode === this.doc.config.mode &&
@@ -291,7 +324,9 @@ function buildFields(fields) {
   rows.clear();
   const common = panel.querySelector('.avoidance-fields');
   common.replaceChildren();
-  for (const f of fields) {
+  for (const group of ['control','perception']) {
+   const heading=document.createElement('h3');heading.textContent=group==='control'?'导航与车体保护':'雷达感知与栅格';common.appendChild(heading);
+   for (const f of fields.filter(f=>f.group===group)) {
     const row = document.createElement('div'); row.className = 'avoidance-row';
     const label = document.createElement('label'); label.htmlFor = `avoidance-${f.group}-${f.name}`;
     label.textContent = `${f.label}${f.unit ? ` (${f.unit})` : ''}`;
@@ -299,7 +334,8 @@ function buildFields(fields) {
       const input=document.createElement('input');input.type='checkbox';input.id=label.htmlFor;
       const values=document.createElement('p');values.className='cam-meta avoidance-values';
       input.addEventListener('change',()=>client.edit(f.group,f.name,input.checked));
-      row.append(label,input,values);common.appendChild(row);
+      const desc=document.createElement('p');desc.className='cam-meta avoidance-description';desc.textContent=f.description;
+      row.append(label,input,values,desc);common.appendChild(row);
       rows.set(`${f.group}.${f.name}`,{slider:null,input,values,spec:f});continue;
     }
     const slider = document.createElement('input'); slider.type = 'range';
@@ -321,8 +357,10 @@ function buildFields(fields) {
       control.addEventListener('change', edit);
       control.addEventListener('blur', () => render(client));
     }
-    row.append(label, slider, input, values); common.appendChild(row);
+    const desc=document.createElement('p');desc.className='cam-meta avoidance-description';desc.textContent=f.description+` 范围：${f.min}～${f.max}${f.unit}。`;
+    row.append(label, slider, input, values, desc); common.appendChild(row);
     rows.set(`${f.group}.${f.name}`, { slider, input, values, spec: f });
+   }
   }
 }
 
@@ -334,6 +372,7 @@ function render(state) {
   panel.querySelector('.avoidance-calibration').textContent = state.doc ?
     `雷达单源；无需额外标定验收。${state.doc.calibration.reason || ''}` : '感知策略：未读取';
   panel.querySelector('.avoidance-save').disabled = !state.canSave();
+  panel.querySelector('.avoidance-apply').disabled = !state.doc || state.dirty || state.saving || state.loading;
   panel.querySelector('.avoidance-refresh').disabled = state.saving || state.loading;
   for (const selector of ['.avoidance-revert', '.avoidance-defaults'])
     panel.querySelector(selector).disabled = !state.doc || state.saving;
@@ -362,7 +401,10 @@ function updateActive() { if (client) client.setActive(visible && !document.hidd
 export function initAvoidanceView() {
   panel = document.querySelector('#brain-avoidance-control-view');
   if (!panel || client) return;
+  // Cached desktop HTML may still contain only the old placeholder.
+  if (!panel.querySelector(".avoidance-fields")) panel.innerHTML = "\n<section class=\"cartesian-section avoidance-panel\"><h2>避障参数</h2><p class=\"avoidance-lock\">任务通道避障固定开启 · 保存后手动应用生效</p><p class=\"cam-meta avoidance-runtime\" role=\"status\">运行状态未同步</p><p class=\"avoidance-saved\"></p><p class=\"avoidance-calibration\" hidden=\"\"></p><div class=\"avoidance-fields\"></div><div class=\"lidar-tools avoidance-actions\"><button class=\"lidar-btn avoidance-save\" disabled=\"\" type=\"button\">保存参数</button><button class=\"lidar-btn avoidance-apply\" disabled=\"\" type=\"button\">应用已保存参数</button><button class=\"lidar-btn avoidance-revert\" disabled=\"\" type=\"button\">撤销</button><button class=\"lidar-btn avoidance-defaults\" disabled=\"\" type=\"button\">默认草稿</button><button class=\"lidar-btn avoidance-refresh\" type=\"button\">重新读取</button></div><p class=\"cam-meta avoidance-status\" role=\"status\">尚未读取保存配置</p><p class=\"cam-meta avoidance-error\" role=\"alert\"></p></section>\n";
   client = new AvoidanceClient(render);
+  panel.querySelector('.avoidance-apply').addEventListener('click', () => client.apply());
   panel.querySelector('.avoidance-save').addEventListener('click', () => client.save());
   panel.querySelector('.avoidance-refresh').addEventListener('click', () => client.refresh(true));
   panel.querySelector('.avoidance-revert').addEventListener('click', () => client.revert());

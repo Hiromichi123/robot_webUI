@@ -14,9 +14,12 @@ const els = {};
 let visible = false;
 let stateTimer = 0;
 let poseTimer = 0;
+let posePending = false;
+let initialized = false;
 let busy = false;
 let rosReady = false;
 let poseData = null;
+let lastSlamState = {};
 
 function el(id) {
   return document.querySelector('#' + id);
@@ -27,6 +30,8 @@ function setMsg(text) {
 }
 
 export function initSlamView() {
+  if (initialized) return;
+  initialized = true;
   els.badge = el('brain-slam-badge');
   els.msg = el('brain-slam-msg');
   els.start = el('brain-slam-start');
@@ -47,8 +52,21 @@ export function initSlamView() {
   els.poseYaw = el('brain-slam-pose-yaw');
   els.poseHz = el('brain-slam-pose-hz');
   els.openMaps = el('brain-slam-open-maps');
+  // 位姿 HUD 属于公共可视化区域，不受右侧 SLAM 页签的开关影响。
+  startPosePolling();
+  window.addEventListener('pagehide', () => {
+    clearInterval(poseTimer);
+    poseTimer = 0;
+  });
+  window.addEventListener('pageshow', startPosePolling);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) pollPose();
+  });
   if (!els.start) return;
 
+  for (const legacyOption of [els.mapping,els.reconstruction]) {
+    const label=legacyOption?.closest('label'); if (label) label.hidden=true;
+  }
   els.start.addEventListener('click', startSlam);
   els.stop.addEventListener('click', stopSlam);
   els.restart.addEventListener('click', restartSlam);
@@ -58,16 +76,17 @@ export function initSlamView() {
 export function setSlamViewVisible(next) {
   visible = !!next;
   clearInterval(stateTimer);
-  clearInterval(poseTimer);
-  stateTimer = poseTimer = 0;
-  if (!visible) {
-    poseData = null;
-    return;
-  }
+  stateTimer = 0;
+  if (!visible) return;
   pollState();
   pollRecording();
   pollPose();
   stateTimer = setInterval(() => { pollState(); pollRecording(); }, 2000);
+}
+
+function startPosePolling() {
+  if (poseTimer) return;
+  pollPose();
   poseTimer = setInterval(pollPose, 250);
 }
 
@@ -76,7 +95,8 @@ export function setSlamViewVisible(next) {
  * rosbridge 的 RELIABLE 读端会堵住发布端的 KEEP_LAST 队列（位姿过一会儿就不动）。
  */
 async function pollPose() {
-  if (!visible) return;
+  if (document.hidden || posePending) return;
+  posePending = true;
   try {
     const res = await fetch('/api/slam/pose', {
       cache: 'no-store',
@@ -87,94 +107,69 @@ async function pollPose() {
   } catch {
     poseData = null;
   }
+  posePending = false;
   renderPose();
 }
 
-async function startSlam() {
-  if (busy) return;
-  busy = true;
-  renderButtons();
-  setMsg('正在启动 SLAM…');
-  try {
-    const res = await fetch('/api/debug/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        target: 'slam',
-        reconstruction: !!els.reconstruction?.checked,
-        slam_mapping: !!els.mapping?.checked,
-      }),
-    });
-    const obj = await res.json().catch(() => null);
-    if (!res.ok || !obj || !obj.ok) {
-      throw Error((obj && obj.error) || ('HTTP ' + res.status));
-    }
-    setMsg(`已启动（pid ${obj.pid}），建图保存时停止会先导出 PCD`);
-  } catch (error) {
-    setMsg(`启动被拒：${error.message}`);
-  } finally {
-    busy = false;
-    pollState();
+async function finishRecordingBeforeStop() {
+  let response=await fetch('/api/slam-record/state',{cache:'no-store'});
+  let record=await response.json();
+  if (!response.ok || !record.ok) throw Error(record.error || '无法确认地图录制状态');
+  if (record.state==='starting' || record.state==='recording') {
+    setMsg('正在结束录制并保存地图…');
+    response=await fetch('/api/slam-record/stop',{method:'POST'});
+    record=await response.json();
+    if (!response.ok || !record.ok) throw Error(record.error || '地图保存未确认');
+  }
+  const deadline=performance.now()+35000;
+  while (['starting','recording','saving'].includes(record.state)) {
+    if (performance.now()>deadline) throw Error('地图仍在保存，请稍后重试停止 SLAM');
+    await new Promise(resolve=>setTimeout(resolve,500));
+    response=await fetch('/api/slam-record/state',{cache:'no-store'});
+    record=await response.json();
+    if (!response.ok || !record.ok) throw Error(record.error || '地图保存状态不可确认');
   }
 }
 
-async function stopSlam() {
+async function controlSlam(action) {
   if (busy) return;
-  busy = true;
-  renderButtons();
-  setMsg('正在停止 SLAM（雷达驱动继续运行）…');
+  busy=true; renderButtons();
+  setMsg(action==='stop' ? '正在停止 SLAM，雷达原始点云继续运行…' : action==='restart' ? '正在重启 SLAM 并重新初始化定位…' : '正在启动 JT16 SLAM…');
   try {
-    const res = await fetch('/api/debug/stop', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target: 'slam' }),
+    if (action==='stop' || action==='restart') await finishRecordingBeforeStop();
+    const response=await fetch('/api/slam/control',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action}),signal:AbortSignal.timeout(50000),
     });
-    const obj = await res.json().catch(() => null);
-    if (!res.ok || !obj || !obj.ok) {
-      throw Error((obj && obj.error) || ('HTTP ' + res.status));
-    }
-    setMsg(obj.already_stopped ? 'SLAM 已不在运行' : '停止中，建图模式下需等待 PCD 导出');
-  } catch (error) {
-    setMsg(`停止被拒：${error.message}`);
-  } finally {
-    busy = false;
-    pollState();
-  }
+    const result=await response.json();
+    if (!response.ok || !result.ok) throw Error(result.error || 'SLAM 控制未确认');
+    rosReady=!!result.ros_ready;
+    renderState(result.slam);
+    setMsg(action==='stop' ? 'SLAM 已停止，雷达原始点云继续运行' : 'SLAM 已启动，等待 IMU 与定位初始化；请保持小车静止');
+  } catch(error) {setMsg('操作未完成：'+error.message);}
+  finally {busy=false;renderButtons();pollState();}
 }
-
+async function startSlam() {return controlSlam('start');}
+async function stopSlam() {return controlSlam('stop');}
 async function restartSlam() {
   if (busy) return;
-  if (!window.confirm('重启 SLAM 会中断当前导航并重新初始化定位，确定继续？')) return;
-  busy = true;
-  renderButtons();
-  setMsg('正在重启 SLAM…');
-  try {
-    const res = await fetch('/api/debug/slam/restart', { method: 'POST' });
-    const obj = await res.json().catch(() => null);
-    if (!res.ok || !obj || !obj.ok) {
-      throw Error((obj && obj.error) || ('HTTP ' + res.status));
-    }
-    setMsg('已发出重启请求');
-  } catch (error) {
-    setMsg(`重启失败：${error.message}`);
-  } finally {
-    busy = false;
-    pollState();
-  }
+  if (!window.confirm('重启会停止当前任务并重建导航原点，是否继续？')) return;
+  return controlSlam('restart');
 }
 
 async function pollState() {
   if (!visible) return;
   try {
-    const res = await fetch('/api/debug/state', { cache: 'no-store' });
+    const res = await fetch('/api/slam/control', { cache: 'no-store' });
     const obj = await res.json();
-    if (!obj || !obj.ok || !obj.targets) return;
-    rosReady = !!obj.targets.ros?.ready;
-    renderState(obj.targets.slam || {});
+    if (!obj || !obj.ok || !obj.slam) return;
+    rosReady = !!obj.ros_ready;
+    renderState(obj.slam || {});
   } catch { /* 服务重启空窗，忽略这一轮 */ }
 }
 
 function renderState(st) {
+  lastSlamState=st;
   const running = !!st.running;
   const stopping = !!st.stopping;
   if (els.badge) {
@@ -184,8 +179,8 @@ function renderState(st) {
       els.badge.classList.add('is-ext');
     } else if (running) {
       els.badge.textContent = `运行中${st.ready ? ' · 就绪' : ' · 启动中'}`;
-      els.badge.classList.toggle('is-on', st.source === 'page');
-      els.badge.classList.toggle('is-ext', st.source !== 'page');
+      els.badge.classList.toggle('is-on', ['page','systemd'].includes(st.source));
+      els.badge.classList.toggle('is-ext', !['page','systemd'].includes(st.source));
     } else {
       els.badge.textContent = '未运行';
       els.badge.classList.remove('is-on', 'is-ext');
@@ -217,21 +212,11 @@ function renderState(st) {
   renderButtons(st);
 }
 
-function renderButtons(st = {}) {
-  const running = !!st.running;
-  const stopping = !!st.stopping;
-  const pageOwned = st.source === 'page';
-  if (els.start) {
-    els.start.disabled = busy || running || stopping || !rosReady;
-    els.start.title = !rosReady ? '请先在「调试 → ROS 通信」启动 ROS' : '';
-  }
-  if (els.stop) {
-    els.stop.disabled = busy || !running || stopping || !pageOwned;
-    els.stop.title = running && !pageOwned ? '手工启动的实例，本页不代为停止' : '';
-  }
-  if (els.restart) {
-    els.restart.disabled = busy || !running || stopping || !pageOwned;
-  }
+function renderButtons(st = lastSlamState) {
+  const running=!!st.running, stopping=!!st.stopping;
+  if (els.start) {els.start.disabled=busy || running || stopping;els.start.title='';}
+  if (els.stop) {els.stop.disabled=busy || !running || stopping;els.stop.title='';}
+  if (els.restart) {els.restart.disabled=busy || stopping;els.restart.title='';}
 }
 
 async function pollRecording() {
@@ -265,7 +250,7 @@ async function pollRecording() {
  * 数据来自 /api/slam/pose（板端订阅 /lidar_data），frequency 由板端统计。
  */
 function renderPose() {
-  if (!visible || !els.poseRow) return;
+
   const fresh = !!poseData && poseData.fresh !== false;
   const fmt = (v) => (Number.isFinite(v) ? v.toFixed(2) : '-');
   const hz = Number(poseData?.hz);
@@ -286,6 +271,6 @@ function renderPose() {
   write('brain-lidar-pose-yaw', fmt(poseData?.yaw));
   write('brain-lidar-pose-hz', hzText);
 
-  els.poseRow.classList.toggle('is-stale', !fresh);
+  els.poseRow?.classList.toggle('is-stale', !fresh);
   el('brain-lidar-pose-hud')?.classList.toggle('is-stale', !fresh);
 }

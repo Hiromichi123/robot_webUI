@@ -153,3 +153,48 @@ sudo systemctl restart jxg-web
 - `GET /api/fs/?op=...` → 文件管理（WebFTP）
 - 管控平台 TCP：一行一条 JSON，上行 `hello` / `telemetry` / `ack` / `result` / `pong` / ops，
   下行 `ping` / `command` / `ops`
+
+
+### Chassis input selector
+
+The integrated chassis card switches between manual and navigation input through
+`GET/POST /api/chassis/mode` (POST JSON: `{"mode":"manual"}` or
+`{"mode":"navigation"}`). Existing Web authentication and same-origin write
+checks apply. A switch aborts the current mission, neutralizes PWM, restarts the
+bridge, and confirms the new input topic with a DISARMED heartbeat. It never
+starts a mission or arms manual control.
+
+On the KICKPI deployment, install `scripts/chassis_mode.py` root-owned as
+`/usr/local/lib/jxg/chassis_mode.py` (0755) and install the narrowly scoped
+`deploy/chassis-mode.sudoers` in `/etc/sudoers.d/jxg-chassis-mode` (0440),
+then validate with `visudo -cf /etc/sudoers.d/jxg-chassis-mode`.
+The helper supports only the two fixed input modes and the known driver service.
+
+
+### JT16 SLAM service controls
+
+The SLAM tab uses GET/POST /api/slam/control (POST JSON action: start, stop,
+or restart). It manages jxg-jt16-slam.service, independently of the raw lidar.
+Navigation is managed by jxg-jt16-navigation.service; a SLAM start/restart
+resets navigation and its coordinate session after aborting the current mission
+and disabling PWM. The UI finishes and saves an active recording before stop
+or restart. A direct control request is refused while a recording is active.
+
+Install scripts/slam_control.py root-owned as /usr/local/lib/jxg/slam_control.py
+(0755), deploy/slam-control.sudoers as /etc/sudoers.d/jxg-slam-control (0440),
+and the two deploy/jxg-jt16-{slam,navigation}.service units in /etc/systemd/system.
+Install deploy/jxg-jt16-components.conf as the stack's 60-components.conf drop-in.
+The deploy/jt16 folder records the matching board launch and health scripts.
+After daemon-reload, restart jxg-jt16-stack.service. Its dependency units start
+at boot; stopping SLAM manually leaves raw lidar running and is respected by
+the health monitor. A restart creates a new navigation coordinate session.
+
+
+### JT16 避障参数页
+避障页提供44项导航与感知参数，使用 scripts/jt16_avoidance_config.py 的统一契约。
+保存文件为 ~/.config/robodog/jt16_navigation.json，与旧机器狗配置分开。
+保存不会改变当前运行值；“应用已保存参数”先结束任务并解除底盘使能，再重启
+jxg-jt16-navigation.service，SLAM与地图录制保持运行。应用会重建导航原点；已保存航点按当前导航坐标直接使用，不要求重新确认。
+运行栏展示当前服务启动快照，并核对服务 InvocationID 和两个导航、一个感知进程。
+部署时同步 scripts/slam_control.py 至 /usr/local/lib/jxg/slam_control.py，
+同步 deploy/jt16/navigation_preview.launch.py 至 ~/jt16_ws/，编译并部署两个导航/感知可执行文件。

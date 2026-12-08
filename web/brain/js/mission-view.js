@@ -377,10 +377,6 @@ function ensureMapView() {
                 if (els.mapHint) els.mapHint.textContent = '导航原点未就绪，禁止添加地图航点；先启动定位链路。';
                 return;
             }
-            if (draft.navigationSession && draft.navigationSession !== navigationOrigin.session_id && draft.steps.some(s => isWaypoint(s.type))) {
-                if (els.mapHint) els.mapHint.textContent = '导航原点已变化，请清除旧航点后重新选点。';
-                return;
-            }
             draft.navigationSession = navigationOrigin.session_id;
             const nav = worldToNavigation({x,y,z:0}, navigationOrigin);
             // 地图点选默认只要求位置；需要终点朝向时选「带航向到点」。
@@ -582,13 +578,10 @@ function sendLoaded() {
     const m = loadedMission();
     if (!m || executionLocked()) return false;
     if (!ensureTopics()) return false;
-    if (!navigationOrigin?.session_id || Date.now() - navigationOriginAt > 3000 ||
-        (m.steps.some(s => isWaypoint(s.type)) && m.navigationSession !== navigationOrigin.session_id)) {
-        alert('当前导航原点与任务航点不匹配。请启动定位，在当前原点下重新选点或确认坐标后保存。');
-        return false;
-    }
     const plan = planOf(m);
-    plan.navigation_session = navigationOrigin.session_id;
+    // Saved coordinates are used as-is in the current navigation frame.
+    // Session metadata is diagnostic only and never gates saved waypoints.
+    if (navigationOrigin?.session_id) plan.navigation_session = navigationOrigin.session_id;
     plan.confirm = executionAuto ? 'none' : 'each';
     if (!publish(txMission, JSON.stringify(plan))) {
         if (els.result) els.result.textContent = '下发失败，未确认执行；不会自动重发';
@@ -1528,12 +1521,7 @@ async function saveDraft() {
     if (setting.enabled && (!times.length || times.length > 24 || times.some(t => !validTime(t)) || new Set(times).size !== times.length)) {
         alert('请设置1～24个有效时间（HH:mm），同一任务内时间不能重复'); return false;
     }
-    const hasWaypoints = draft.steps.some(s => isWaypoint(s.type));
-    if (hasWaypoints && navigationOrigin?.session_id !== draft.navigationSession) {
-        if (!navigationOrigin?.session_id || Date.now() - navigationOriginAt > 3000 ||
-            !confirm('这些航点必须使用当前启动时的车辆坐标系。已核对全部坐标并绑定当前导航原点？')) return false;
-        draft.navigationSession = navigationOrigin.session_id;
-    }
+    if (navigationOrigin?.session_id) draft.navigationSession = navigationOrigin.session_id;
     const origin = draftOrigin;
     const entry = {name, confirm:draft.confirm, map:draft.map || '', navigationSession:draft.navigationSession, steps:normalizeSteps(draft.steps), savedAt:nowMs()};
     mutationBusy = true;

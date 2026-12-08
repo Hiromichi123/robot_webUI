@@ -152,6 +152,7 @@ add_executable(web_server
     src/bms_ble.cpp
     src/platform_bridge.cpp
     src/brain_proxy.cpp
+    src/camera_v4l2.cpp
 )
 target_include_directories(web_server PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src

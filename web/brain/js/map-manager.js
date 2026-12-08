@@ -56,7 +56,7 @@ const PLATFORM_KEY = 'jxg_platform_map_upload';
 const PLATFORM_DEFAULT = {
   url: 'http://127.0.0.1:8080',
   token: '',
-  device: '四足机器人 JXG',
+  device: '无人驾驶履带车',
 };
 let platformCfg = loadPlatformCfg();
 
@@ -108,7 +108,8 @@ async function pushMap(name) {
       name,
       device: platformCfg.device || '',
       url: platformCfg.url || '',
-      token: platformCfg.token || '',
+      // 平台令牌用独立参数名：板载鉴权 token 与它同名会互相抢占
+      platform_token: platformCfg.token || '',
     });
     const res = await fetch(`/api/maps/push?${q.toString()}`, { method: 'POST', cache: 'no-store' });
     let body = {};

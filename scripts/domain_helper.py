@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import time
 """web_server 的领域逻辑辅助进程(Unix socket, 不监听 TCP)。
 
 web_server(C++) 负责 HTTP 入口与进程生命周期；本进程只承载三类必须复用
@@ -10,6 +11,8 @@ web_server(C++) 负责 HTTP 入口与进程生命周期；本进程只承载三�
 由 web_server 启动/监护，socket 默认 ~/.local/state/jxg-web/domain.sock。
 """
 import json
+import subprocess
+import threading
 import os
 import socket
 import socketserver
@@ -24,6 +27,8 @@ from mission_scheduler import Scheduler
 from helmet_inference import HelmetInference
 from avoidance_config import module as avoidance_module
 
+_SLAM_CONTROL_LOCK = threading.Lock()
+_CHASSIS_MODE_LOCK = threading.Lock()
 _SCHEDULES = Scheduler()
 _HELMET = HelmetInference()
 _HELMET_LOCK = __import__('threading').RLock()
@@ -71,6 +76,10 @@ class Handler(BaseHTTPRequestHandler):
     # ── 路由 ──────────────────────────────────────────────
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == '/api/slam/control':
+            return self._slam_control(False)
+        if path == '/api/chassis/mode':
+            return self._chassis_mode(False)
         if path == '/api/mission/schedules':
             try:
                 return self._json(_SCHEDULES.list())
@@ -88,6 +97,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == '/api/slam/control':
+            return self._slam_control(True)
+        if path == '/api/chassis/mode':
+            return self._chassis_mode(True)
         if path == '/api/mission/schedules':
             try:
                 body = json.loads(self._body(131072) or b'{}')
@@ -117,6 +130,69 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(500, '保存定时失败：' + str(exc))
         return self._err(404, '不支持的路径')
 
+    def _slam_control(self, write):
+        if write:
+            if not self._origin_ok():
+                return self._err(403, 'SLAM 控制只接受同源请求')
+            if self.headers.get_content_type() != 'application/json':
+                return self._err(415, '必须使用 application/json')
+            try:
+                body=json.loads(self._body(1024))
+            except (ValueError,TypeError):
+                return self._err(400, '请求格式无效')
+            if not isinstance(body,dict) or set(body)!={'action'} or body['action'] not in ('start','stop','restart'):
+                return self._err(400, 'action 必须是 start、stop 或 restart')
+            action=body['action']
+        else:
+            action='status'
+        if write and not _SLAM_CONTROL_LOCK.acquire(blocking=False):
+            return self._err(409, '正在切换 SLAM 状态')
+        try:
+            command=['/usr/local/lib/jxg/slam_control.py',action]
+            if write: command=['/usr/bin/sudo','-n',*command]
+            result=subprocess.run(command,capture_output=True,text=True,timeout=45 if write else 5)
+            if result.returncode:
+                sys.stderr.write('[slam-control] '+result.stderr[-2000:])
+                return self._err(503, 'SLAM 控制未确认，请检查服务状态；录制中请先结束并保存')
+            return self._json(json.loads(result.stdout.strip().splitlines()[-1]))
+        except (subprocess.TimeoutExpired, ValueError, OSError) as exc:
+            return self._err(503, 'SLAM 控制未确认: '+str(exc))
+        finally:
+            if write: _SLAM_CONTROL_LOCK.release()
+
+    def _chassis_mode(self, write):
+        if not write:
+            try:
+                import yaml
+                cfg = yaml.safe_load(Path('/home/jinjiao/ros2_ws/install/share/tracked_base_bridge/config/tracked_base.yaml').read_text())
+                params = cfg['/tracked_base/tracked_base_bridge']['ros__parameters']
+                return self._json({'ok': True, 'mode': params['input_source']})
+            except (OSError, ValueError, KeyError) as exc:
+                return self._err(503, str(exc))
+        if not self._origin_ok():
+            return self._err(403, '控制模式切换只接受同源请求')
+        if self.headers.get_content_type() != 'application/json':
+            return self._err(415, '必须使用 application/json')
+        try:
+            body = json.loads(self._body(1024))
+        except (ValueError, TypeError):
+            return self._err(400, '请求格式无效')
+        if not isinstance(body, dict) or set(body) != {'mode'} or body['mode'] not in ('manual', 'navigation'):
+            return self._err(400, 'mode 必须为 manual 或 navigation')
+        if not _CHASSIS_MODE_LOCK.acquire(blocking=False):
+            return self._err(409, '正在切换底盘控制模式')
+        try:
+            result = subprocess.run(['/usr/bin/sudo', '-n', '/usr/local/lib/jxg/chassis_mode.py', body['mode']],
+                                    capture_output=True, text=True, timeout=30)
+            if result.returncode:
+                sys.stderr.write('[chassis-mode] '+result.stderr[-2000:])
+                return self._err(503, '切换未确认，底盘保持停车；请检查服务状态')
+            return self._json(json.loads(result.stdout.strip().splitlines()[-1]))
+        except (subprocess.TimeoutExpired, ValueError, OSError) as exc:
+            return self._err(503, '切换未确认，请检查底盘状态: '+str(exc))
+        finally:
+            _CHASSIS_MODE_LOCK.release()
+
     # ── 避障 ──────────────────────────────────────────────
     def _avoidance(self, write):
         try:
@@ -131,6 +207,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != 'application/json':
                 return self._err(415, '必须使用 application/json')
             body = config.strict_json(self._body(16384))
+            if isinstance(body,dict) and set(body)=={'action','expected_revision'} and body['action']=='apply':
+                if getattr(config,'SCHEMA_VERSION',None)!=3 or not hasattr(config,'launch_config'):
+                    return self._err(400,'此链路不支持应用 JT16 配置')
+                if body['expected_revision']!=config.load()['revision']:
+                    return self._err(409,'配置已变化，请重新读取')
+                result=subprocess.run(['/usr/bin/sudo','-n','/usr/local/lib/jxg/slam_control.py','apply-navigation'],
+                                      capture_output=True,text=True,timeout=45)
+                if result.returncode:
+                    sys.stderr.write('[avoidance-apply] '+result.stderr[-2000:])
+                    return self._err(503,'应用未确认，请重新读取运行状态')
+                for _ in range(30):
+                    applied=config.response()
+                    if applied.get('runtime',{} ) and applied['runtime']['revision']==applied['revision']:break
+                    time.sleep(.1)
+                return self._json(applied)
             if not isinstance(body, dict) or set(body) != {'config', 'expected_revision'}:
                 return self._err(400, '请求必须包含 config 和 expected_revision')
             return self._json(config.save(body['config'], body['expected_revision']))
@@ -138,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(409, str(exc))
         except (ValueError, TypeError) as exc:
             return self._err(400, str(exc))
-        except OSError as exc:
+        except (OSError,subprocess.SubprocessError) as exc:
             return self._err(500, str(exc))
 
     def _prepare(self):

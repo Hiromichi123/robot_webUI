@@ -16,6 +16,9 @@ const movement = panel.closest('#movement-control-view');
 const status = panel.querySelector('[data-drive-status]');
 const arm = panel.querySelector('[data-drive-arm]');
 const pwm = panel.querySelector('[data-drive-pwm]');
+const modeButtons = [...panel.querySelectorAll('[data-drive-mode]')];
+const modeStatus = panel.querySelector('[data-drive-mode-status]');
+let actualInput = null, modeBusy = false, driverMaxVx = 0.5, driverMaxWz = 2.5;
 const levers = ['throttle', 'steering'].map((name) => panel.querySelector('[data-drive-' + name + ']'));
 const pointers = new Map();
 const url = new URL(location.href);
@@ -34,6 +37,7 @@ let pending = 0;
 let requestedAt = 0;
 let enabled = false;
 let lastVelocityAt = 0;
+let remoteBlocked = false;   // 云平台正在遥控: 本地手柄整体让位
 
 let seq = Date.now() * 1000 + Math.floor(Math.random() * 1000);
 
@@ -49,8 +53,20 @@ function command(cmd, id = ++seq) {
 }
 
 function refresh() {
-  arm.disabled = !ready || permitted;
-  for (const lever of levers) lever.disabled = !permitted;
+  for (const button of modeButtons) {
+    const selected = button.dataset.driveMode === actualInput;
+    button.setAttribute('aria-pressed', String(selected));
+    button.disabled = modeBusy || remoteBlocked || selected;
+  }
+  if (modeBusy) modeStatus.textContent = '正在停车并切换输入模式…';
+  else if (actualInput) modeStatus.textContent = '当前模式：' + (actualInput === 'manual' ? '手柄控制' : '导航模式');
+  if (remoteBlocked) {          // 云平台在控: 本地全部禁用
+    arm.disabled = true;
+    for (const lever of levers) lever.disabled = true;
+    return;
+  }
+  arm.disabled = modeBusy || !ready || permitted;
+  for (const lever of levers) lever.disabled = modeBusy || !permitted;
 }
 
 function stop(lock = false, force = false) {
@@ -79,6 +95,25 @@ function connect() {
     let message, data;
     try {
       message = JSON.parse(event.data);
+      // 非 rosbridge 帧: 云平台控制权的广播控制帧(broadcastFrame 直发, 无 op 字段)
+      if (message.type === 'control_blocked') {
+        if (!remoteBlocked) {
+          remoteBlocked = true;
+          stop(true, true);          // 立刻卸力并锁定手柄
+          status.textContent = message.reason === 'platform_estop_latched'
+            ? '云平台已急停，本地手柄禁用' : '云平台遥控中，本地手柄已让位';
+          refresh();
+        }
+        return;
+      }
+      if (message.type === 'control_released') {
+        if (remoteBlocked) {
+          remoteBlocked = false;
+          status.textContent = '云平台已释放控制权，手柄已锁定';
+          refresh();
+        }
+        return;
+      }
       if (message.op !== 'publish') return;
       data = JSON.parse(message.msg.data);
     } catch {
@@ -90,7 +125,11 @@ function connect() {
         const [left, right] = data.commanded_pulse_us;
         pwm.textContent = '目标 PWM · 油门 ' + left + ' µs · 转向 ' + right + ' µs';
       }
-      ready = ['usbgpio', 'sysfs'].includes(data.backend) && ['rc_mixed', 'wheel_pwm'].includes(data.drive_mode)
+      if (Number.isFinite(data.max_wz_rps) && data.max_wz_rps > 0 && data.max_wz_rps <= 2.5) driverMaxWz = data.max_wz_rps;
+      const navigationInput = data.velocity_topic === namespace + '/autonomy_cmd_vel';
+      actualInput = navigationInput ? 'navigation' : ['rc_cmd_vel','cmd_vel'].some(t => data.velocity_topic === namespace + '/' + t) ? 'manual' : null;
+      if (Number.isFinite(data.max_vx_mps) && data.max_vx_mps > 0 && data.max_vx_mps <= 0.7) driverMaxVx = data.max_vx_mps;
+      ready = !navigationInput && ['usbgpio', 'sysfs'].includes(data.backend) && ['rc_mixed', 'wheel_pwm'].includes(data.drive_mode)
         && data.mapping_confirmed && data.state !== 'FAULT';
       const fallbackTopic = data.drive_mode === 'rc_mixed'
         ? namespace + '/rc_cmd_vel' : namespace + '/cmd_vel';
@@ -103,7 +142,8 @@ function connect() {
         send({ op: 'advertise', topic: velocityTopic, type: 'geometry_msgs/msg/Twist', queue_size: 1 });
       }
       if (!ready || (enabled && data.state !== 'ENABLED' && heartbeatAt - requestedAt > ENABLE_ACK_TIMEOUT_MS)) stop(true);
-      status.textContent = ready ? (permitted ? '手柄已就绪' : '底盘在线，手柄已锁定') : '底盘未就绪或故障';
+      status.textContent = navigationInput ? '底盘在线，导航输入模式（手柄已锁定）'
+        : ready ? (permitted ? '手柄已就绪' : '底盘在线，手柄已锁定') : '底盘未就绪或故障';
       refresh();
     } else if (message.topic === ackTopic && pending && data.seq === pending && data.code !== 0) {
       pending = 0;
@@ -127,11 +167,11 @@ function connect() {
 }
 
 function publishVelocity() {
-  if (!ready || !velocityTopic) return;
+  if (modeBusy || !ready || !velocityTopic || remoteBlocked) return;
   const [throttle, steering] = levers.map((lever) => Number(lever.value) / 100);
   // The receiving controller mixes the throttle and steering channels into wheel speeds.
-  const forward = 0.5 * throttle;
-  const yaw = 2.5 * steering;
+  const forward = driverMaxVx * throttle;
+  const yaw = driverMaxWz * steering;
   // 2026-12-06: 发送失败仅跳过本轮(50ms 后自然重发),不能 stop(true)。
   // 原逻辑一遇缓冲区拥塞就 disable+锁死,是"车只动一下"的直接原因。
   send({ op: 'publish', topic: velocityTopic, msg: {
@@ -140,8 +180,36 @@ function publishVelocity() {
   } });
 }
 
+
+for (const button of modeButtons) button.addEventListener('click', async () => {
+  if (modeBusy || remoteBlocked || button.dataset.driveMode === actualInput) return;
+  const desiredMode = button.dataset.driveMode;
+  modeBusy = true;
+  stop(true, true);
+  refresh();
+  try {
+    const began = performance.now();
+    const response = await fetch('/api/chassis/mode', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({mode:desiredMode}), signal:AbortSignal.timeout(35000),
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw Error(result.error || '模式切换失败');
+    const deadline = performance.now() + 4000;
+    while ((actualInput !== desiredMode || heartbeatAt <= began) && performance.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 100));
+    if (actualInput !== desiredMode || heartbeatAt <= began) throw Error('未收到新模式心跳，请检查底盘状态');
+    modeBusy = false;
+    refresh();
+  } catch (error) {
+    modeBusy = false;
+    refresh();
+    modeStatus.textContent = '切换未确认：' + error.message;
+  }
+});
+
 arm.addEventListener('click', () => {
-  if (!ready || movement?.hidden) return;
+  if (modeBusy || !ready || movement?.hidden) return;
   permitted = true;
   status.textContent = '手柄已就绪';
   refresh();

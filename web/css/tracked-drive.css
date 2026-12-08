@@ -15,8 +15,8 @@
 /* The integrated chassis remains available on brain-role mobile deployments. */
 body.role-brain.has-tracked-drive [data-group-tabs="control"] > [data-control-tab]:not([data-control-tab="movement"]) { display: none; }
 @media (max-width: 768px) {
-  body.unified-web:has(#movement-control-view:not([hidden])) .control-panel { order: 0; }
-  body.unified-web:has(#movement-control-view:not([hidden])) .viewport { order: 1; }
+  body.unified-web:has(#movement-control-view:not([hidden])):not(.brain-visual-active) .control-panel { order: 0; }
+  body.unified-web:has(#movement-control-view:not([hidden])):not(.brain-visual-active) .viewport { order: 1; }
   #movement-control-view { min-width: 0; padding: 0 10px 12px; }
   #movement-control-view > .tracked-drive { order: -3; width: 100%; max-width: 29rem; margin: .5rem auto; padding: .75rem; flex: none; }
   .tracked-drive button { min-height: 44px; touch-action: manipulation; }
@@ -25,3 +25,7 @@ body.role-brain.has-tracked-drive [data-group-tabs="control"] > [data-control-ta
   .tracked-lever { width: 3.5rem; height: clamp(140px, 27dvh, 216px); }
   .tracked-drive [data-drive-pwm] { font-size: .8rem; overflow-wrap: anywhere; }
 }
+
+.drive-mode-switch { display:grid; grid-template-columns:1fr 1fr; gap:.5rem; margin:.65rem 0; }
+.drive-mode-switch button[aria-pressed="true"] { background:#17665f; border-color:#53d4bf; opacity:1; }
+.tracked-drive [data-drive-mode-status] { font-size:.85rem; color:#b8d8e8; }

@@ -1,0 +1,16 @@
+[Unit]
+Description=JT16 localization adapter and tracked navigation
+BindsTo=jxg-jt16-stack.service
+PartOf=jxg-jt16-stack.service
+After=jxg-jt16-stack.service
+[Service]
+Type=simple
+User=jinjiao
+Environment=HOME=/home/jinjiao
+Environment=FASTDDS_BUILTIN_TRANSPORTS=UDPv4
+WorkingDirectory=/home/jinjiao/jt16_ws
+ExecStart=/home/jinjiao/jt16_ws/run_navigation_preview.sh
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=10

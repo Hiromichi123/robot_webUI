@@ -3327,7 +3327,8 @@ struct WebBridge::Impl
             return;
         }
 
-        std::string cache = has_query
+        const bool immutable_asset = has_query && (std::string(resolved).find("/vendor/")!=std::string::npos || std::string(resolved).find("/model/")!=std::string::npos);
+        std::string cache = immutable_asset
             ? "Cache-Control: public, max-age=31536000, immutable\r\n"
             : "Cache-Control: no-cache\r\n";
         std::ostringstream resp_hdr;

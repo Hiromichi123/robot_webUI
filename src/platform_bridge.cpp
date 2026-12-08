@@ -98,6 +98,36 @@ bool              g_arm_known = false;
 // 只有 resume 显式解除。这是安全联锁, 不可被 teleop 自动清除。
 bool              g_estop_latched = false;
 
+// ---- 控制权仲裁(方案B): 平台 teleop 活跃判定 ----
+std::atomic<int64_t> g_remote_last_teleop_ms{0};   // 最近一次 teleop 的 steady_clock 毫秒
+std::atomic<bool>    g_remote_active{false};       // 平台是否正在遥控
+std::atomic<bool>    g_remote_estop{false};        // 平台急停闩锁(供 web 同步)
+std::function<void(bool)> g_control_change_fn;     // 控制权变化回调
+std::mutex           g_cc_mu;
+
+void Log(const std::string &msg);   // 前置声明(定义在后面, RefreshRemoteActive 需先用到)
+
+inline int64_t NowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               Clock::now().time_since_epoch()).count();
+}
+
+// 刷新控制权: 800ms 内有 teleop 视为平台在控
+void RefreshRemoteActive()
+{
+    const bool active = (NowMs() - g_remote_last_teleop_ms.load()) <= 800;
+    if (active != g_remote_active.load())
+    {
+        g_remote_active.store(active);
+        std::function<void(bool)> cb;
+        { std::lock_guard<std::mutex> lk(g_cc_mu); cb = g_control_change_fn; }
+        if (cb) cb(active);
+        Log(active ? "控制权: 平台接管遥控" : "控制权: 平台释放遥控");
+    }
+}
+
+
 // ---- 平台连接日志(环形缓冲,供 Web 平台管理页查看) ----
 std::mutex g_connlog_mu;
 std::deque<std::pair<long long, std::string>> g_connlog;
@@ -1280,6 +1310,9 @@ void HandleLine(int fd, const std::string &line, const VelFn &vel,
     {
         JsonGetNum(args_raw, "vx", a);
         JsonGetNum(args_raw, "wz", b);
+        // 控制权仲裁(方案B): 任何 teleop 速度帧都算平台在控, web 侧据此让位。
+        g_remote_last_teleop_ms.store(NowMs());
+        RefreshRemoteActive();
         // 履带底盘默认 DISARMED, 速度帧会被静默丢弃: 每 400ms 补一次 enable。
         // watchdog=0.5s, 超过它控制器自动 stop() 回 DISARMED, 故必须持续重上膛。
         // 注意: 此处不得 return, 否则跳过函数末尾的 SendAck 会让平台判定指令失败。
@@ -1322,6 +1355,7 @@ void HandleLine(int fd, const std::string &line, const VelFn &vel,
             std::lock_guard<std::mutex> lk(g_arm_mu);
             g_estop_latched = true;
             g_arm_known = false;   // 恢复后必须重新上膛
+            g_remote_estop.store(true);   // M1: 让 web 侧同步感知云端急停
         }
         Log("急停已触发: 已卸力(DISARMED) 并闩锁, 需 resume 解除");
     }
@@ -1332,6 +1366,7 @@ void HandleLine(int fd, const std::string &line, const VelFn &vel,
             std::lock_guard<std::mutex> lk(g_arm_mu);
             g_estop_latched = false;
             g_arm_known = false;
+            g_remote_estop.store(false);
         }
         command("enable");
         Log("急停已解除, 底盘重新上膛(ENABLED)");
@@ -1645,6 +1680,7 @@ void ThreadMain(Config cfg, VelFn vel, CommandFn command)
             }
 
             const auto now = Clock::now();
+            RefreshRemoteActive();   // 每 200ms 复核: 平台停发 teleop 超 800ms 即释放控制权
             if (now >= next_telem)
             {
                 if (!SendLineLocked(fd, TelemetryFrame())) { alive = false; break; }
@@ -1661,6 +1697,8 @@ void ThreadMain(Config cfg, VelFn vel, CommandFn command)
         board_ops::PtySetExitHandler(nullptr);  // 先摘回调,避免清理时向已断开的 fd 发送
         board_ops::PtyCloseAll();               // 关闭全部 PTY 会话并回收子进程/线程
         board_ops::LogStreamStop();  // 连接断开时终止日志跟随,避免子进程泄漏
+        g_remote_last_teleop_ms.store(0);   // 断线立即释放控制权
+        RefreshRemoteActive();              // 断线: 让 web 立刻可恢复
         g_send_fd.store(-1);
         ::close(fd);
         g_connected.store(false);
@@ -1950,6 +1988,26 @@ std::string ConnectionLogsJson(int limit)
     }
     os << "]}";
     return os.str();
+}
+
+bool RemoteControlActive()
+{
+    // 顺带刷新一次, 保证调用方拿到的是最新状态(即便后台线程尚未 tick)
+    const bool active = (NowMs() - g_remote_last_teleop_ms.load()) <= 800;
+    if (active != g_remote_active.load()) g_remote_active.store(active);
+    return g_remote_active.load();
+}
+
+bool RemoteEstopLatched()
+{
+    std::lock_guard<std::mutex> lk(g_arm_mu);
+    return g_estop_latched;
+}
+
+void SetControlChangeFn(std::function<void(bool)> fn)
+{
+    std::lock_guard<std::mutex> lk(g_cc_mu);
+    g_control_change_fn = std::move(fn);
 }
 
 }  // namespace platform_bridge

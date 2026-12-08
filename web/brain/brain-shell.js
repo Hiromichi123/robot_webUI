@@ -1,11 +1,12 @@
+import { initAvoidanceView, setAvoidanceViewVisible } from './js/avoidance-view.js?v=20261208waypoints';
 import { initCameraView, setCameraViewVisible } from './js/chassis-camera-view.js?v=20261127directions';
 import { initLidarView, setLidarViewVisible, setLidarTelemetryVisible } from './js/lidar-view.js?v=2026110802';
-import { initMapManager, setMapViewVisible } from './js/map-manager.js?v=2026110913';
-import { initSlamView, setSlamViewVisible } from './js/slam-view.js?v=2026110805';
+import { initMapManager, setMapViewVisible } from './js/map-manager.js?v=2026120722';
+import { initSlamView, setSlamViewVisible } from './js/slam-view.js?v=20261208waypoints';
 import { initDogView, setDogViewVisible } from './js/dog-view.js?v=2026110803';
 import { initVoiceView, setVoiceViewVisible } from './js/voice-view.js?v=2026110924';
 import { initPeripheralView, setPeripheralViewVisible } from './js/peripheral-view.js?v=2026111001';
-import { initMissionView, setMissionViewVisible, setMissionMgrViewVisible } from './js/mission-view.js?v=20261115tracked';
+import { initMissionView, setMissionViewVisible, setMissionMgrViewVisible } from './js/mission-view.js?v=20261208waypoints';
 import { initHelmetView, setHelmetViewVisible } from './js/helmet-view.js?v=2026110916';
 import { initYoloViews, setYoloTabVisible } from './js/yolo-view.js?v=20261112b';
 import { createAvoidanceMap } from './js/avoidance-map.js?v=20261115tracked';
@@ -55,6 +56,7 @@ export function setBrainTab(tab) {
   setMissionMgrViewVisible(tab === 'brain-mission-mgr');
   if (tab === 'brain-avoidance') showUnifiedVisual('avoidance');
   setSlamViewVisible(tab === 'brain-slam');
+  setAvoidanceViewVisible(tab === 'brain-avoidance');
   setDogViewVisible(tab === 'brain-dog');
   setVoiceViewVisible(tab === 'brain-voice');
   setPeripheralViewVisible(tab === 'brain-peripherals');
@@ -87,7 +89,7 @@ export function showUnifiedVisual(view) {
 export function initBrainShell() {
   if (initialized) return;
   initialized = true;
-  initCameraView(); initLidarView(); initMapManager(); initSlamView(); initDogView(); initVoiceView(); initPeripheralView(); initMissionView();
+  initAvoidanceView(); initCameraView(); initLidarView(); initMapManager(); initSlamView(); initDogView(); initVoiceView(); initPeripheralView(); initMissionView();
   initHelmetView(); initYoloViews(); initDebugView(); initRosDebug(); initSensorWaves();
   avoidanceMap = createAvoidanceMap(document.querySelector('#brain-visual-avoidance'));
   document.querySelector('#unified-visual-select').addEventListener('change', event => showUnifiedVisual(event.target.value));

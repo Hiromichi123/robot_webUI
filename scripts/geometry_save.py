@@ -51,7 +51,12 @@ def writer(root,q):
 def main():
  import rclpy,signal,argparse,multiprocessing,resource,queue,datetime
  from rclpy.signals import SignalHandlerOptions
- from raw_adapter import DenseWorld
+ from rclpy.node import Node
+ from rclpy.qos import qos_profile_sensor_data
+ from sensor_msgs.msg import PointCloud2
+ from sensor_msgs_py.point_cloud2 import read_points_numpy
+ # The registered cloud is already in the SLAM world frame. No MID360
+ # extrinsics, camera calibration, or a second odometry transform is needed.
  p=argparse.ArgumentParser();p.add_argument('--seconds',type=float,default=0);p.add_argument('--session-root');p.add_argument('--status-file');args=p.parse_args()
  stamp=datetime.datetime.now().strftime('%Y%m%d_%H%M%S');base=Path.home()/'lidar_maps';root=Path(args.session_root) if args.session_root else base/('pointlio_5cm_'+stamp)
  if args.session_root and root.exists():raise RuntimeError('Session already exists')
@@ -65,26 +70,35 @@ def main():
  rclpy.init(args=['--ros-args','--log-level','error'],signal_handler_options=SignalHandlerOptions.NO);signal.signal(signal.SIGINT,handler);signal.signal(signal.SIGTERM,handler)
  report('starting')
  sampling={'skipped':0,'queue_full':0,'queued':0}
- class GeometryNode(DenseWorld):
+ class GeometryNode(Node):
   def __init__(self):
+   super().__init__('jt16_geometry_recorder')
    self.last_input=0
-   super().__init__(voxel_m=VOXEL,process_period=.02,local_only=True,use_camera=False)
+   self.frames=0
+   self.frame_id=None
+   self.subscription=self.create_subscription(PointCloud2,'/cloud_registered',self.cloud,qos_profile_sensor_data)
   def cloud(self,msg):
    now=time.monotonic()
    if now-self.last_input<.2:sampling['skipped']+=1;return
-   self.last_input=now;super().cloud(msg)
- class Sink:
-  def publish(self,msg):
-   arr=np.frombuffer(bytes(msg.data),np.float32).reshape(-1,5)[:,:4].copy()
-   try:q.put_nowait(arr);sampling['queued']+=1
-   except queue.Full:
-    sampling['queue_full']+=1
-    if sampling['queue_full']==1 or sampling['queue_full']%50==0:print('几何保存写入繁忙：丢弃本次抽样帧，保留现有体素，导航继续。',flush=True)
- node=GeometryNode();node.pub=Sink()
+   if not msg.header.frame_id or msg.width*msg.height>1000000:return
+   if self.frame_id is not None and msg.header.frame_id!=self.frame_id:
+    raise RuntimeError('SLAM world frame changed during recording')
+   fields={f.name for f in msg.fields}
+   if not {'x','y','z'}.issubset(fields):return
+   names=('x','y','z','intensity') if 'intensity' in fields else ('x','y','z')
+   arr=np.asarray(read_points_numpy(msg,field_names=names,skip_nans=True),dtype=np.float32).reshape(-1,len(names))
+   arr=arr[np.isfinite(arr).all(axis=1)]
+   if not len(arr):return
+   if len(names)==3:arr=np.column_stack((arr,np.zeros(len(arr),dtype=np.float32)))
+   self.frame_id=msg.header.frame_id
+   self.last_input=now
+   try:q.put_nowait(arr.copy());sampling['queued']+=1;self.frames+=1
+   except queue.Full:sampling['queue_full']+=1
+ node=GeometryNode()
  if not args.status_file and os.environ.get('RECONSTRUCTION','0')!='1':
   from std_msgs.msg import String
   status_pub=node.create_publisher(String,'/lidar_recorder/status',2)
-  node.create_timer(.5,lambda:status_pub.publish(String(data=json.dumps({'state':'idle','frames':node.frames,'points':0,'source':'/cloud_registered_body','use_odom_pose':True,'voxel_size':VOXEL,'msg':'Point-LIO 5cm几何保存','degraded':False}))))
+  node.create_timer(.5,lambda:status_pub.publish(String(data=json.dumps({'state':'idle','frames':node.frames,'points':0,'source':'/cloud_registered','use_odom_pose':False,'voxel_size':VOXEL,'msg':'Point-LIO 5cm几何保存','degraded':False}))))
  start=None;deadline=time.monotonic()+25;failure=None;last_report=0
  try:
   while not stop[0]:

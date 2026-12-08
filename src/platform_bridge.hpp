@@ -77,6 +77,15 @@ std::string ConnectionLogsJson(int limit);
 /// 手动切换链路模式: auto / direct / relay
 bool SetRelayMode(const std::string &mode, std::string *error);
 
+// ---- 控制权仲裁(方案B 软互斥) ----
+/// 平台是否正在遥控(最近 800ms 内收到过 teleop 速度帧)。
+/// 为 true 时 web 侧速度帧应让位, 避免两路手柄同时注入同一话题互相覆盖。
+bool RemoteControlActive();
+/// 平台是否已急停闩锁(web 必须同步感知, 否则会静默解除云端急停)
+bool RemoteEstopLatched();
+/// 注册控制权变化回调(platform_active 变化时触发, 用于向浏览器广播)
+void SetControlChangeFn(std::function<void(bool platform_active)> fn);
+
 // ---- 遥测缓存(ROS 订阅回调调用,线程安全) ----
 /// /rl_real/pose2d 原始 float[7]: x,y,z,yaw,vel_x,vel_y,yaw_rate
 void UpdatePose(const std::vector<float> &data);

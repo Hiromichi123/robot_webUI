@@ -637,7 +637,7 @@ public:
         }
 
         const std::string command =
-            "env RMW_IMPLEMENTATION=rmw_cyclonedds_cpp OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 "
+            "env RMW_IMPLEMENTATION=rmw_fastrtps_cpp OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 "
             "LD_LIBRARY_PATH=\"$HOME/micromamba/envs/ros/lib:${LD_LIBRARY_PATH:-}\" "
             "nice -n 10 python " + script_ + " --session-root " + root +
             " --status-file " + status_path;
@@ -1127,7 +1127,7 @@ private:
         auto it = errors_.find(key);
         s.error = it == errors_.end() ? "" : it->second;
         if (key == "ros") {
-            s.ready = owned && external_pid < 0 && PortOpen(9090);
+            s.ready = s.running && PortOpen(9090);
             double started = 0;
             if (owned && !s.ready && JsNumber(record, "started_epoch", started) &&
                 NowSec() - started > 30)
@@ -1375,6 +1375,7 @@ bool DomainRelay(const std::string &method, const std::string &path,
     std::string req = method + " " + path + (query.empty() ? "" : "?" + query) +
                       " HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
     auto it = headers.find("content-type");
+    if (it == headers.end()) it = headers.find("Content-Type");
     if (it != headers.end()) req += "Content-Type: " + it->second + "\r\n";
     if (method == "POST" || method == "PUT" || method == "DELETE")
         req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
@@ -1517,7 +1518,9 @@ bool HandleMaps(const std::string &method, const std::string &path,
                 url = e ? e : "http://127.0.0.1:8080";
             }
             while (!url.empty() && url.back() == '/') url.pop_back();
-            std::string token = QueryGet(query, "token");
+            // 平台令牌走独立参数名，避免与板载鉴权 query 里的 token 互相抢占
+            std::string token = QueryGet(query, "platform_token");
+            if (token.empty()) token = QueryGet(query, "token");   // 兼容旧前端
             if (token.empty()) {
                 const char *e = std::getenv("JXG_PLATFORM_TOKEN");
                 token = e ? e : "";
@@ -1769,6 +1772,10 @@ bool LocalApi::Handle(const std::string &method, const std::string &path,
         JsonErr(503, "领域辅助进程不可用，请查看 ~/logs/domain-helper.log", out);
         return true;
     };
+
+    if (path == "/api/slam/control") return relay(50000);
+    if (path == "/api/chassis/mode") return relay(35000);
+    if (path == "/api/avoidance/config") return relay(50000);
 
     if (path == "/api/maps" || path.rfind("/api/maps/", 0) == 0)
         return HandleMaps(method, path, query, headers, body, out);

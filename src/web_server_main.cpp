@@ -76,6 +76,8 @@
 #include <vector>
 #include <zstd.h>
 
+#include "camera_v4l2.hpp"   // V4L2 三路分时采集(取代 scripts/camera_sources.py)
+
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -3098,6 +3100,84 @@ public:
         Publish(0, std::move(jpeg), w, h, w, h);
     }
 
+    // ---- V4L2 采集器直供 (进程内采集, 取代 camera_sources.py + ROS 中转) ----
+    // jpeg 是完整 JPEG(SOI..EOI)。三路都是普通彩色 USB 相机(MJPG),
+    // 因此不需要 mono8 转换, 直接:
+    //   1) Publish 进内存槽 -> /api/camera/{frame,state}
+    //   2) 写 web/camera-live/{usb3,usb1,usb2}.jpg + .json -> 前端 chassis-camera-view.js
+    //   3) 如果有人看该路 WebRTC/H.265, 直接喂编码器(省掉一次 libjpeg 重编码)
+    void OnV4l2Jpeg(camera_v4l2::Slot slot, const uint8_t *data, size_t len)
+    {
+        if (!data || len < 4) return;
+        int idx = 0;
+        const char *snap = "usb3";
+        switch (slot)
+        {
+        case camera_v4l2::Slot::Color: idx = 0; snap = "usb3"; break;
+        case camera_v4l2::Slot::Ir1:   idx = 1; snap = "usb1"; break;
+        case camera_v4l2::Slot::Ir2:   idx = 2; snap = "usb2"; break;
+        default: return;
+        }
+        int w = 0, h = 0;
+        if (!JpegSize(data, len, &w, &h)) return;
+
+        std::string jpeg(reinterpret_cast<const char *>(data), len);
+        if (idx == 0)
+            g_color_motion.store(ColorMotionDiff(data, len));
+
+        // 喂 WebRTC / H.265 (跳过 mono8 展开, 彩色 JPEG 直接可编)
+        const bool need_web =
+            (webrtc_stream::Wanted(idx == 0 ? "color" : (idx == 1 ? "ir1" : "ir2")) ||
+             whip_stream::Wanted(idx == 0 ? "color" : (idx == 1 ? "ir1" : "ir2")));
+        if (need_web && g_ir_webrtc_feed)
+            g_ir_webrtc_feed(idx, jpeg);
+        if (idx != 0 && g_ir_h265_feed)
+            g_ir_h265_feed(idx, jpeg);
+
+        WriteSnapshot(snap, jpeg);
+        Publish(idx, std::move(jpeg), w, h, w, h);
+    }
+
+    // 写 web/camera-live/{name}.jpg + {name}.json (前端轮询用)。
+    // 每路最多 0.4s 落一次盘, 避免每帧都写(USB 轮转时三路加起来约 13fps)。
+    void WriteSnapshot(const char *name, const std::string &jpeg)
+    {
+        // usb1 -> 槽1, usb2 -> 槽2, usb3 -> 槽0 (与 Publish 的 idx 一致)
+        const int si = (name[3] == '3') ? 0 : (name[3] == '1' ? 1 : 2);
+        const double now = SteadyNow();
+        double &last = snap_last_[si];
+        if (now - last < 0.4) return;
+        last = now;
+        const std::string dir = std::string(WEB_ROOT) + "/camera-live/";
+        const std::string jpg_path = dir + name + ".jpg";
+        const std::string json_path = dir + name + ".json";
+        const std::string jpg_tmp = jpg_path + ".tmp";
+        const std::string json_tmp = json_path + ".tmp";
+
+        {
+            std::ofstream f(jpg_tmp, std::ios::binary | std::ios::trunc);
+            if (!f) return;
+            f.write(jpeg.data(), static_cast<std::streamsize>(jpeg.size()));
+            if (!f) return;
+        }
+        std::rename(jpg_tmp.c_str(), jpg_path.c_str());
+
+        char frame_id[32];
+        std::snprintf(frame_id, sizeof(frame_id), "%.0f",
+                      now * 1e9);
+        std::ostringstream json;
+        json << "{\"state\": \"running\", \"source\": \"" << name
+             << "\", \"frame_id\": \"" << frame_id << "\"}";
+        {
+            std::ofstream f(json_tmp, std::ios::binary | std::ios::trunc);
+            if (!f) return;
+            const std::string body = json.str();
+            f.write(body.data(), static_cast<std::streamsize>(body.size()));
+            if (!f) return;
+        }
+        std::rename(json_tmp.c_str(), json_path.c_str());
+    }
+
     // ---- 红外 (Image, mono8) ----
     void OnIr(const sensor_msgs::msg::Image::SharedPtr msg, int cam)
     {
@@ -3306,6 +3386,7 @@ private:
     };
 
     Slot slots_[3];
+    double snap_last_[3] = {0.0, 0.0, 0.0};  // 快照上次落盘时刻
     double ir_last_[3] = {0.0, 0.0, 0.0};  // 红外上次编码时刻 (单调时钟)
     double last_resub_ = 0.0;              // 上次重建彩色订阅的时刻
     std::function<void()> color_resubscribe_;
@@ -3716,8 +3797,41 @@ public:
         safety_py_ = jxg_paths::Install() + "/lib/core_2026/start_local_safety.py";
     }
 
+    bool ManagedJt16() const {
+        return ::access("/etc/systemd/system/jxg-jt16-slam.service",F_OK)==0;
+    }
+    slam_bridge::OpResult ManagedJt16Operation(const std::string& action) {
+        local_api::Response response;
+        const std::map<std::string,std::string> headers{{"Content-Type","application/json"}};
+        LocalApi::Instance().Handle("POST","/api/slam/control","",headers,
+            "{\"action\":\""+action+"\"}",&response);
+        return {response.status,response.body};
+    }
+    std::string ManagedJt16State() {
+        local_api::Response response;
+        LocalApi::Instance().Handle("GET","/api/slam/control","",{},"",&response);
+        if (response.status!=200) return "";
+        const auto key=response.body.find("\"slam\"");
+        if(key==std::string::npos)return "";
+        const auto begin=response.body.find('{',key);
+        const auto end=MatchBrace(response.body,begin);
+        if(begin==std::string::npos || end==std::string::npos)return "";
+        auto result=response.body.substr(begin,end-begin+1);
+        // Legacy pages use source=page as their permission-to-control flag.
+        // The new endpoint continues to report the real source=systemd.
+        const auto source=result.find("\"source\"");
+        if(source!=std::string::npos){
+            const auto colon=result.find(':',source);
+            const auto a=result.find('"',colon),b=result.find('"',a+1);
+            if(a!=std::string::npos && b!=std::string::npos)result.replace(a,b-a+1,"\"page\"");
+        }
+        result.insert(result.size()-1,",\"manager\":\"systemd\"");
+        return result;
+    }
+
     std::string StateJson()
     {
+        if(ManagedJt16()) {const auto state=ManagedJt16State();if(!state.empty())return state;}
         std::lock_guard<std::recursive_mutex> g(mu_);
         Status s = CurrentStatusLocked();
         std::ostringstream os;
@@ -3762,11 +3876,13 @@ public:
 
     slam_bridge::OpResult Start(bool reconstruction, bool slam_mapping)
     {
+        if(ManagedJt16()) return ManagedJt16Operation("start");
         return StartInternal(reconstruction, slam_mapping, false);
     }
 
     slam_bridge::OpResult Stop()
     {
+        if(ManagedJt16()) return ManagedJt16Operation("stop");
         std::lock_guard<std::recursive_mutex> g(mu_);
         Status s = CurrentStatusLocked();
         if (!s.running)
@@ -3791,6 +3907,7 @@ public:
 
     slam_bridge::OpResult Restart()
     {
+        if(ManagedJt16()) return ManagedJt16Operation("restart");
         std::lock_guard<std::recursive_mutex> g(mu_);
         if (stopping_ || restarting_)
             return {409, ErrJson("SLAM 正在停止/重启，请等待完成")};
@@ -5713,10 +5830,40 @@ int main(int argc, char **argv)
             }));
         camera_bridge::get_frame = [cam_buf](int cam) { return cam_buf->GetFrame(cam); };
         camera_bridge::get_state = [cam_buf](int cam) { return cam_buf->GetState(cam); };
-        cam_buf->StartWatchdog();
-        StartCameraNicWatchdog();   // 相机 USB 网卡重新枚举后自动重启(重建 DDS)
-        std::cout << "[web] brain camera capture ready (sub color + infra1/2)"
-                  << std::endl;
+
+        // ── 采集方式: 进程内 V4L2 (默认) 或 旧 ROS 订阅 (JXG_V4L2_CAPTURE=0) ──
+        // V4L2 直采能绕开 camera_sources.py 的 ffmpeg 子进程与 ROS 中转,
+        // 三路 USB 相机分时独占(USB2.0 等时带宽硬限制), 每路 ~4.5fps,
+        // 一轮约 1.7s < kFreshS(2.0s), 平台不会判断流。
+        bool v4l2_capture = true;
+        if (const char *e = std::getenv("JXG_V4L2_CAPTURE"))
+            v4l2_capture = !(e[0] == '0' && e[1] == '\0');
+
+        if (v4l2_capture) {
+            auto cfg = camera_v4l2::DefaultConfig();
+            std::string cerr_msg;
+            const bool ok = camera_v4l2::Start(
+                cfg,
+                [cam_buf](camera_v4l2::Slot slot, const uint8_t *d, size_t n, uint64_t) {
+                    cam_buf->OnV4l2Jpeg(slot, d, n);
+                },
+                &cerr_msg);
+            if (ok) {
+                std::cout << "[web] brain camera capture ready (in-process V4L2, "
+                             "3-way time-sliced)"
+                          << std::endl;
+            } else {
+                std::cerr << "[web] V4L2 capture start failed: " << cerr_msg
+                          << " -> falling back to ROS subscriptions" << std::endl;
+                v4l2_capture = false;
+            }
+        }
+        if (!v4l2_capture) {
+            cam_buf->StartWatchdog();
+            StartCameraNicWatchdog();   // 相机 USB 网卡重新枚举后自动重启(重建 DDS)
+            std::cout << "[web] brain camera capture ready (sub color + infra1/2)"
+                      << std::endl;
+        }
 
         // ── YOLO 裁剪画面: 供 /api/yolo/frame 对外展示 ──
         // 订阅本身就是开关: 没有订阅者时 yolo_node 不会编码 JPEG。
@@ -5743,14 +5890,11 @@ int main(int argc, char **argv)
         // ── SLAM 生命周期(并入本进程, Point-LIO 仍是独立进程) ──
         static SlamSupervisor slam_sup;
         slam_bridge::get_debug_state = [] { return slam_sup.MergedStateJson(); };
-        slam_bridge::start_slam = [](bool, bool) {
-            auto result = decltype(slam_sup.Start(false, false)){};
-            result.status = 409;
-            result.body = R"({"ok":false,"error":"JT16 lifecycle is managed by the existing JT16 control page on port 8080"})";
-            return result;
+        slam_bridge::start_slam = [](bool reconstruction, bool mapping) {
+            return slam_sup.Start(reconstruction,mapping);
         };
         slam_bridge::stop_slam = [] { return slam_sup.Stop(); };
-        slam_bridge::restart_slam = [] { return slam_bridge::start_slam(false, false); };
+        slam_bridge::restart_slam = [] { return slam_sup.Restart(); };
         slam_bridge::get_slam_log = [](size_t off) { return slam_sup.LogJson(off); };
         std::cout << "[web] brain slam lifecycle ready (in-process supervisor, "
                      "Point-LIO child process)" << std::endl;
@@ -5798,8 +5942,12 @@ int main(int argc, char **argv)
         const char *brief_gain_env = std::getenv("JXG_BRIEFING_GAIN");
         const double brief_gain = (brief_gain_env && *brief_gain_env)
                                       ? std::atof(brief_gain_env) : 4.0;
+        // 播放设备: 原 USB 声卡 A311 已拔除, 改为环境变量可配, 默认板载 codec。
+        const char *brief_dev_env = std::getenv("JXG_AUDIO_PLAY_DEV");
+        const std::string brief_dev = (brief_dev_env && *brief_dev_env)
+                                          ? std::string(brief_dev_env) : std::string("default");
         static BriefingAudioPlayer brief_player(
-            brief_home + "/briefing_audio", "plughw:CARD=A311,DEV=0", 48000, 2, brief_gain,
+            brief_home + "/briefing_audio", brief_dev, 48000, 2, brief_gain,
             [](const std::string &s) {
                 {
                     std::lock_guard<std::mutex> g(brief_mu);
@@ -5862,8 +6010,11 @@ int main(int argc, char **argv)
         static auto asr_status_pub = node->create_publisher<std_msgs::msg::String>(
             "/rl_asr/status", 10);
         const std::string asr_model = brief_home + "/asr_models/vosk-model-small-cn-0.22";
+        const char *asr_dev_env = std::getenv("JXG_AUDIO_CAP_DEV");
+        const std::string asr_dev = (asr_dev_env && *asr_dev_env)
+                                        ? std::string(asr_dev_env) : std::string("default");
         static AsrEngine asr_engine(
-            asr_model, "plughw:CARD=A311,DEV=0", 16000, 2, true, "A311", "Mic", 100,
+            asr_model, asr_dev, 16000, 2, true, "A311", "Mic", 100,
             AsrEngine::Callbacks{
                 [](const std::string &s) {
                     std_msgs::msg::String m;
@@ -6069,7 +6220,7 @@ int main(int argc, char **argv)
 
             // 摄像头: 彩色 + 两路红外（直接复用相机采集的状态 JSON）
             os << ",\"cameras\":[";
-            const char *labels[3] = {"彩色", "红外 1", "红外 2"};
+            const char *labels[3] = {"前视", "左视", "右视"};
             for (int i = 0; i < 3; ++i) {
                 if (i) os << ",";
                 os << "{\"cam\":" << i << ",\"label\":\"" << labels[i] << "\",\"detail\":"
@@ -6166,8 +6317,8 @@ int main(int argc, char **argv)
             for (int i = 0; i < 2; ++i) {
                 const std::string stream = i == 0 ? "ir1" : "ir2";
                 H265Encoder::Config icfg;
-                icfg.width = 544;
-                icfg.height = 640;
+                icfg.width = 640;
+                icfg.height = 480;
                 icfg.fps = 15;
                 icfg.bps = 800000;
                 icfg.gop = 45;
@@ -6303,8 +6454,8 @@ int main(int argc, char **argv)
                 const std::string stream = i == 0 ? "ir1" : "ir2";
                 H265Encoder::Config icfg;
                 icfg.avc = true;
-                icfg.width = 544;
-                icfg.height = 640;
+                icfg.width = 640;
+                icfg.height = 480;
                 icfg.fps = 15;
                 icfg.bps = 1000000;
                 icfg.gop = 45;
@@ -6568,7 +6719,31 @@ int main(int argc, char **argv)
 
     if (!bridge.start(
             port, web_root,
-            [&pub_cmd_vel](const WebBridge::CmdVel &v) {
+            [&pub_cmd_vel, &bridge](const WebBridge::CmdVel &v) {
+                // 控制权仲裁(方案B): 平台正在遥控时, 浏览器速度帧必须让位,
+                // 否则两路 10Hz 交替注入同一话题会让车抽搐、方向乱跳。
+                if (platform_bridge::RemoteControlActive())
+                {
+                    static std::atomic<int64_t> last_warn{0};
+                    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                    if (now_ms - last_warn.load() > 1000)   // 限频 1s, 避免刷屏
+                    {
+                        last_warn.store(now_ms);
+                        bridge.broadcastFrame(
+                            "{\"type\":\"control_blocked\",\"by\":\"platform\","
+                            "\"reason\":\"platform_teleop_active\"}");
+                    }
+                    return;   // 丢弃该帧
+                }
+                // 平台急停闩锁期间同样拒绝, 除非前端已收到 release
+                if (platform_bridge::RemoteEstopLatched())
+                {
+                    bridge.broadcastFrame(
+                        "{\"type\":\"control_blocked\",\"by\":\"platform\","
+                        "\"reason\":\"platform_estop_latched\"}");
+                    return;
+                }
                 geometry_msgs::msg::Twist t;
                 t.linear.x = v.x;
                 t.linear.y = v.y;
@@ -6642,6 +6817,15 @@ int main(int argc, char **argv)
         if (g_bridge_enabled)
         {
             platform_bridge::Start(cfg, g_bridge_vel, g_bridge_cmd);
+            // 控制权变化 -> 广播给浏览器, 让前端自动停杆并灰显推杆
+            platform_bridge::SetControlChangeFn([&bridge](bool platform_active) {
+                if (platform_active)
+                    bridge.broadcastFrame(
+                        "{\"type\":\"control_blocked\",\"by\":\"platform\","
+                        "\"reason\":\"platform_takeover\"}");
+                else
+                    bridge.broadcastFrame("{\"type\":\"control_released\",\"by\":\"platform\"}");
+            });
             std::cout << "[platform] TCP 桥目标 " << cfg.host << ":" << cfg.port
                       << " sn=" << cfg.sn << std::endl;
         }

@@ -15,7 +15,7 @@
         var touch  = navigator.maxTouchPoints > 1 && matchMedia('(pointer: coarse)').matches;
         var narrow = window.innerWidth <= 768;
         var mobile = /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent) || touch || narrow;
-        if (mobile) location.replace('./mobile.html?v=20261207mobile');
+        if (mobile) location.replace('./mobile.html?v=20261208waypoints');
       })();
     </script>
 <link href="./css/style.css?v=20261127directions" rel="stylesheet"/>
@@ -36,8 +36,8 @@
         }
       }
     </script>
-<link href="./brain/brain.css?v=20261127placeholder" rel="stylesheet"/><link href="./brain/yolo.css?v=20261112a" rel="stylesheet"/><link rel="stylesheet" href="/css/tracked-drive.css?v=20261207mobile">
-<script type="module" src="/js/tracked-drive.js?v=20261206timing"></script>
+<link href="./brain/brain.css?v=20261127placeholder" rel="stylesheet"/><link href="./brain/yolo.css?v=20261112a" rel="stylesheet"/><link rel="stylesheet" href="/css/tracked-drive.css?v=20261207modes">
+<script type="module" src="/js/tracked-drive.js?v=20261207turnrange"></script>
 </head>
 <body class="sim-off unified-web">
 <main id="app">
@@ -202,6 +202,11 @@
 <aside class="control-panel" id="control-panel">
 <section class="tracked-drive" data-tracked-drive aria-label="差速车控制">
 <h2>差速车控制</h2>
+<div class="drive-mode-switch" role="group" aria-label="底盘控制模式">
+<button type="button" data-drive-mode="manual" aria-pressed="false">手柄控制</button>
+<button type="button" data-drive-mode="navigation" aria-pressed="false">导航模式</button>
+</div>
+<p data-drive-mode-status role="status" aria-live="polite">正在确认控制模式…</p>
 <p data-drive-status role="status" aria-live="polite">正在连接底盘…</p>
 <button data-drive-arm type="button" disabled>启用手柄</button>
 <div class="tracked-levers" role="group" aria-label="油门和转向">
@@ -1154,10 +1159,7 @@
 </section>
 </div>
 </div><div aria-labelledby="brain-avoidance-tab" class="brain-panel" data-brain-panel="avoidance" hidden="" id="brain-avoidance-control-view" role="tabpanel">
-<section class="cartesian-section avoidance-panel">
-<h2>JT16 近场避障</h2>
-<p class="cam-meta">占用地图按 1 m × 1 m 履带车体预览。地图或位姿无效时，导航任务停止。</p>
-</section>
+<section class="cartesian-section avoidance-panel"><h2>避障参数</h2><p class="avoidance-lock">任务通道避障固定开启 · 保存后手动应用生效</p><p class="cam-meta avoidance-runtime" role="status">运行状态未同步</p><p class="avoidance-saved"></p><p class="avoidance-calibration" hidden=""></p><div class="avoidance-fields"></div><div class="lidar-tools avoidance-actions"><button class="lidar-btn avoidance-save" disabled="" type="button">保存参数</button><button class="lidar-btn avoidance-apply" disabled="" type="button">应用已保存参数</button><button class="lidar-btn avoidance-revert" disabled="" type="button">撤销</button><button class="lidar-btn avoidance-defaults" disabled="" type="button">默认草稿</button><button class="lidar-btn avoidance-refresh" type="button">重新读取</button></div><p class="cam-meta avoidance-status" role="status">尚未读取保存配置</p><p class="cam-meta avoidance-error" role="alert"></p></section>
 </div><div aria-labelledby="brain-maps-tab" class="brain-panel" data-brain-panel="maps" hidden="" id="brain-maps-control-view" role="tabpanel">
 <section class="camera-section">
 <div class="section-heading"><h2>地图管理</h2><span id="brain-maps-tab-state">中央视图</span></div>
@@ -1460,7 +1462,7 @@
 </main>
 <script src="./vendor/xterm/xterm.js?v=530"></script>
 <script src="./vendor/xterm/fit-addon.js?v=080"></script>
-<script src="./js/main.js?v=20261207mobile" type="module"></script>
+<script src="./js/main.js?v=20261208waypoints" type="module"></script>
 <script>
       // PWA Service Worker 注册:使页面在机载计算机关机/重启期间仍可从缓存加载。
       // 注意:仅注册,不拦截 WebSocket(/ws 遥测命令),离线时前端显示断开态。

@@ -6,6 +6,9 @@ from pathlib import Path
 
 def _load():
     override = os.environ.get('ROBODOG_SAFETY_MODULE')
+    if not override and Path('/etc/systemd/system/jxg-jt16-navigation.service').exists():
+        import jt16_avoidance_config
+        return jt16_avoidance_config
     path = Path(override) if override else Path.home() / 'ros2_ws/install/share/core_2026/safety_config.py'
     spec = importlib.util.spec_from_file_location('robodog_safety_config', path)
     if not spec or not spec.loader:

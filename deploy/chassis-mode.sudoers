@@ -1,0 +1,1 @@
+jinjiao ALL=(root) NOPASSWD: /usr/local/lib/jxg/chassis_mode.py
