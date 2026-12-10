@@ -86,9 +86,40 @@ bool RemoteEstopLatched();
 /// 注册控制权变化回调(platform_active 变化时触发, 用于向浏览器广播)
 void SetControlChangeFn(std::function<void(bool platform_active)> fn);
 
+// ---- v2.4 协议对齐新增能力 ----
+
+/// ROS 订阅流: 起 `ros2 topic echo` 常驻子进程，逐条文本以 ros_msg 帧上行。
+/// 同一 sub_id 重复调用时先停旧的。topic 必须是合法 ROS 名。
+bool RosSubStart(const std::string &sub_id, const std::string &topic,
+                 const std::string &type, std::string *error);
+/// 停止指定 sub_id 的订阅流(不存在时静默成功)。
+void RosSubStop(const std::string &sub_id);
+/// 进程退出/断线时停掉全部订阅流。
+void RosSubStopAll();
+
+/// 当前播放音量 JSON: {"percent":0-100,"mute":bool,"control":"PCM"}
+std::string AudioVolumeJson();
+/// 设置音量。percent 为空=不改，mute 为 "1"/"0" 或 "true"/"false"，为空=不改。
+bool SetAudioVolume(const std::string &percent, const std::string &mute,
+                    std::string *error);
+
+/// 任务取消播报(v2.4 voice_cancel)：立刻静音，再本地合成「平台任务已取消」。
+void VoiceCancelAnnounce();
+
+/// 同步视频预设路数(v2.4 preset_sync)。streams_raw 是 JSON 数组文本。
+/// 返回成功解析的通道数。设备据此开关 WHIP 推流管道。
+bool ApplyVideoPresets(const std::string &streams_raw, int *applied,
+                       std::string *error);
+
 // ---- 遥测缓存(ROS 订阅回调调用,线程安全) ----
 /// /rl_real/pose2d 原始 float[7]: x,y,z,yaw,vel_x,vel_y,yaw_rate
 void UpdatePose(const std::vector<float> &data);
+/// 履带车专用: 位置取自导航系 /lidar_data(与平台 nav_origin 语义一致),
+/// 速度取自 Point-LIO 里程计 twist。避免 /aft_mapped_to_init 里
+/// "位置=world 系、四元数 yaw=导航系" 的混搭直接上云。
+void UpdateNavPose(double x, double y, double z, double yaw);
+/// 只更新速度分量(来自里程计 twist), 不改位置/朝向
+void UpdateVelocity(double vx, double vy, double yaw_rate);
 /// /rl_real/imu_state 原始 float[19]: quat_wxyz,rpy,acc,gyro,pos_ned,vel_body
 void UpdateImu(const std::vector<float> &data);
 void UpdatePosture(const std::string &json);   // /rl_real/posture 原始 JSON

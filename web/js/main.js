@@ -49,7 +49,7 @@ import { initCameraView, setCameraViewVisible } from './camera-view.js?v=2026102
 import { initLidarView, setLidarViewVisible } from './lidar-view.js?v=2026102001';
 import { initSysAdmin, setTerminalVisible, setFilesVisible, setSystemVisible, setSyslogVisible, setModelsVisible, setServicesVisible, setProcessesVisible, setNetVisible, setDevVisible, setRcVisible, setAboutVisible, setPlatformVisible } from './sysadmin.js?v=2026111405';
 import { initBattery, setBatteryVisible } from './battery.js?v=2026111401';
-import { BRAIN_TABS, initBrainShell, setBrainTab, isSimulationVisible, showUnifiedVisual, setDefaultVisualView } from '../brain/brain-shell.js?v=20261208waypoints';
+import { BRAIN_TABS, initBrainShell, setBrainTab, isSimulationVisible, showUnifiedVisual, setDefaultVisualView } from '../brain/brain-shell.js?v=20261208rejoin';
 
 // 全局 401 拦截:会话 Cookie 过期/服务端更换令牌时,任何 fetch 收到 401
 // 都统一回到登录页(文档级导航本身也会被后端 302,这里覆盖接口层失效)

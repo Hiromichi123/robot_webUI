@@ -1,5 +1,6 @@
 #include "brain_proxy.hpp"
 #include "paths.hpp"
+#include "web_bridge/h265_bridge.hpp"
 
 #include "board_ops.hpp"
 #include "webrtc_stream.hpp"
@@ -15,8 +16,15 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <deque>
+#include <condition_variable>
 #include <mutex>
+#include <sstream>
 #include <string>
+#include <atomic>
+#include <map>
+#include <thread>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -71,8 +79,59 @@ std::string RelayBase() { return Env("JXG_BRAIN_RELAY", "http://192.168.8.137:91
 std::string Token()     { return Env("JXG_BRAIN_TOKEN", Env("WEB_ADMIN_TOKEN", std::string())); }
 
 // ------------------------------------------------------- 实时喊话音频管道
+// ⚠ 写 aplay 管道会被声卡播放速率反压（实测写满管道后每片阻塞 ~1000ms）。
+// 早期实现直接在 TCP 读循环里 fwrite+fflush，喊话期间心跳/遥测/stop/estop
+// 全部收不到（违反协议 §6A「必须非阻塞按序写入」）。
+// 现改为：读循环只把 PCM 投入有界队列并立即返回；专用线程按序写管道，
+// 队列满时丢弃新块（宁可丢音频，不可阻塞控制通道）。
 FILE *g_say_pipe = nullptr;
 std::mutex g_say_mu;
+std::condition_variable g_say_cv;
+std::deque<std::string> g_say_queue;
+std::thread g_say_writer;
+bool g_say_quit = false;
+const size_t kSayQueueMax = 64;  // 约 64 × 1s@16k/16bit ≈ 2MB
+
+void SayWriterLoop()
+{
+    std::unique_lock<std::mutex> lk(g_say_mu);
+    while (true)
+    {
+        g_say_cv.wait(lk, [] { return g_say_quit || !g_say_queue.empty(); });
+        if (g_say_quit && g_say_queue.empty()) return;
+        // 取出全部待写块后在锁外写，避免长时间持锁
+        std::deque<std::string> batch;
+        batch.swap(g_say_queue);
+        FILE *pipe = g_say_pipe;
+        lk.unlock();
+
+        if (pipe != nullptr)
+        {
+            for (const std::string &chunk : batch)
+            {
+                if (chunk.empty()) continue;
+                fwrite(chunk.data(), 1, chunk.size(), pipe);
+                fflush(pipe);
+            }
+        }
+        lk.lock();
+    }
+}
+
+void SayWriterEnsure()
+{
+    std::lock_guard<std::mutex> g(g_say_mu);
+    if (g_say_writer.joinable()) return;
+    g_say_quit = false;
+    g_say_writer = std::thread(SayWriterLoop);
+}
+
+// 关闭管道：必须在持锁状态下调用；队列一并清空
+void SayPipeCloseLocked()
+{
+    g_say_queue.clear();
+    if (g_say_pipe) { pclose(g_say_pipe); g_say_pipe = nullptr; }
+}
 
 std::string DecodeBase64(const std::string &in) {
     static const signed char *rev = nullptr;
@@ -699,6 +758,153 @@ Result BinResult(const std::string &url, const std::string &mime, int timeout_ms
     return r;
 }
 
+// ------------------------------------------------- 平台主动推送面（H.265 / YOLO）
+// v2.4 §3.9：桥只下发 {url, token}，码流/图像由设备自行 HTTP 外拨到平台文件面，
+// 不经桥、不塞 data_resp。每通道一个常驻线程，stop 时置位并 join。
+struct PushHandle
+{
+    std::atomic<bool> stop{false};
+    std::thread       th;
+};
+
+std::mutex g_push_mu;
+std::map<std::string, std::shared_ptr<PushHandle>> g_h265_push;
+std::map<std::string, std::shared_ptr<PushHandle>> g_yolo_push;
+
+inline uint32_t BeU32(const std::string &b, size_t off)
+{
+    if (off + 4 > b.size()) return 0;
+    return (static_cast<uint32_t>(static_cast<unsigned char>(b[off])) << 24)
+         | (static_cast<uint32_t>(static_cast<unsigned char>(b[off + 1])) << 16)
+         | (static_cast<uint32_t>(static_cast<unsigned char>(b[off + 2])) << 8)
+         |  static_cast<uint32_t>(static_cast<unsigned char>(b[off + 3]));
+}
+
+void H265PushLoop(const std::string &stream, const std::string &url,
+                  const std::string &token, PushHandle *job)
+{
+    uint32_t since = 0;
+    int fail = 0;
+    while (!job->stop.load())
+    {
+        const std::string src = WebBase() + "/api/camera/h265/pull?since="
+                              + std::to_string(since) + "&src=" + UrlEncode(stream);
+        Response got;
+        std::string err;
+        if (!HttpCall(src, "GET", std::string(), std::string(), 4000, &got, &err,
+                      std::string(), kMaxBody) || !StatusOk(got.status))
+        {
+            if (++fail > 20) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            continue;
+        }
+        uint32_t newest = since;
+        size_t pos = 0;
+        while (pos + 16 <= got.body.size())
+        {
+            const uint32_t seq = BeU32(got.body, pos);
+            const uint32_t len = BeU32(got.body, pos + 4);
+            if (pos + 16 + len > got.body.size()) break;
+            if (len > 0) newest = seq;
+            pos += 16 + len;
+        }
+        if (!got.body.empty())
+        {
+            Response sent;
+            if (HttpCall(url, "POST", got.body, "application/octet-stream", 8000,
+                         &sent, &err, "X-Robot-Token: " + token + "\r\n", kMaxBody)
+                && StatusOk(sent.status))
+                fail = 0;
+            else if (++fail > 20) break;
+        }
+        if (newest != since) since = newest;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+void YoloPushLoop(const std::string &slot, const std::string &url,
+                  const std::string &token, PushHandle *job)
+{
+    uint32_t seq = 1;
+    int fail = 0;
+    while (!job->stop.load())
+    {
+        const std::string src = WebBase() + "/api/yolo/frame?slot=" + UrlEncode(slot);
+        Response got;
+        std::string err;
+        if (!HttpCall(src, "GET", std::string(), std::string(), 6000, &got, &err,
+                      std::string(), kMaxBody) || !StatusOk(got.status) || got.body.empty())
+        {
+            if (++fail > 60) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(800));
+            continue;
+        }
+        std::string rec;
+        h265_bridge::AppendRecord(rec, seq++, 0, true, got.body);
+        Response sent;
+        if (HttpCall(url, "POST", rec, "application/octet-stream", 8000, &sent, &err,
+                     "X-Robot-Token: " + token + "\r\n", kMaxBody) && StatusOk(sent.status))
+            fail = 0;
+        else if (++fail > 20) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+}
+
+template <typename LoopFn>
+bool StartPush(std::map<std::string, std::shared_ptr<PushHandle>> &table,
+               const std::string &key, LoopFn fn, std::string *error)
+{
+    std::shared_ptr<PushHandle> old;
+    {
+        std::lock_guard<std::mutex> lk(g_push_mu);
+        auto it = table.find(key);
+        if (it != table.end()) { old = it->second; table.erase(it); }
+    }
+    if (old)
+    {
+        old->stop.store(true);
+        if (old->th.joinable()) old->th.join();
+    }
+    auto job = std::make_shared<PushHandle>();
+    PushHandle *raw = job.get();
+    try
+    {
+        job->th = std::thread([raw, fn]() { fn(raw); });
+    }
+    catch (const std::exception &e)
+    {
+        if (error) *error = std::string("推送线程启动失败: ") + e.what();
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_push_mu);
+    table[key] = job;
+    return true;
+}
+
+void StopPush(std::map<std::string, std::shared_ptr<PushHandle>> &table,
+              const std::string &key, bool all)
+{
+    std::vector<std::shared_ptr<PushHandle>> drop;
+    {
+        std::lock_guard<std::mutex> lk(g_push_mu);
+        if (all)
+        {
+            for (auto &kv : table) drop.push_back(kv.second);
+            table.clear();
+        }
+        else
+        {
+            auto it = table.find(key);
+            if (it != table.end()) { drop.push_back(it->second); table.erase(it); }
+        }
+    }
+    for (auto &h : drop)
+    {
+        h->stop.store(true);
+        if (h->th.joinable()) h->th.join();
+    }
+}
+
 }  // namespace
 
 // ---- 供 platform_bridge 复用(ROS 订阅流需要构造命令与校验话题)
@@ -726,7 +932,47 @@ Result Fetch(const std::string &res, const std::string &args_json)
     if (res == "map_pcd")       return BinResult(web + "/api/maps/" + UrlEncode(name),
                                                  "application/octet-stream",
                                                  static_cast<int>(EnvSeconds("JXG_DATA_PCD_TIMEOUT", 90.0f) * 1000));
-    if (res == "camera_state")  return JsonResult(web + "/api/camera/state");
+    if (res == "camera_state")
+    {
+        // v2.3 §12.11 要求返回 channels[{stream,ready,online,codec}]；
+        // 本机 /api/camera/state 是单路彩色快照，这里组装成三路通道状态。
+        const Result color = JsonResult(web + "/api/camera/state");
+        const Result ir1 = JsonResult(web + "/api/camera/ir/state?cam=1");
+        const Result ir2 = JsonResult(web + "/api/camera/ir/state?cam=2");
+        if (!color.ok && !ir1.ok && !ir2.ok)
+        {
+            Result r;
+            r.error = color.error.empty() ? "相机状态不可用" : color.error;
+            return r;
+        }
+        bool ir_h264 = true;
+        if (const char *e = std::getenv("JXG_IR_H264_ENABLE"))
+            ir_h264 = !(e[0] == '0' && e[1] == '\0');
+        const auto channel = [](const char *stream, const Result &st, bool codec_on)
+        {
+            const bool frame = st.ok && JsonBool(st.json, "frame_available");
+            const bool active = whip_stream::Active(stream);
+            std::string s = "{\"stream\":\"";
+            s += stream;
+            s += "\",\"ready\":";
+            s += active ? "true" : "false";
+            s += ",\"online\":";
+            s += active ? "true" : "false";
+            s += ",\"codec\":\"";
+            s += codec_on ? "H264" : "";
+            s += "\",\"frame_available\":";
+            s += frame ? "true" : "false";
+            s += "}";
+            return s;
+        };
+        Result r;
+        r.json = "{\"ok\":true,\"channels\":["
+               + channel("color", color, true) + ","
+               + channel("ir1", ir1, ir_h264) + ","
+               + channel("ir2", ir2, ir_h264) + "]}";
+        r.ok = true;
+        return r;
+    }
     if (res == "camera_frame")  return BinResult(web + "/api/camera/frame", "image/jpeg", 8000);
     if (res == "camera_ir_state")
         return JsonResult(web + "/api/camera/ir/state?cam=" + std::to_string(cam));
@@ -935,7 +1181,8 @@ Result Fetch(const std::string &res, const std::string &args_json)
         if (url.empty() || rtoken.empty())
         { r.error = "缺少平台地址/令牌"; return r; }
         Response got;
-        if (!HttpCall(url, "GET", std::string(), std::string(), 15000, &got, &r.error,
+        // v2.3 §5.2：MISSION_PULL_TIMEOUT=30s，留 2s 余量给计划下发/网络抖动
+        if (!HttpCall(url, "GET", std::string(), std::string(), 28000, &got, &r.error,
                       "X-Robot-Token: " + rtoken + "\r\n")) return r;
         if (!StatusOk(got.status)) { r.error = "平台返回 HTTP " + std::to_string(got.status); return r; }
         if (got.body.empty()) { r.error = "平台未返回任务计划"; return r; }
@@ -1167,16 +1414,18 @@ Result Fetch(const std::string &res, const std::string &args_json)
     // ---- YOLO 模型下发：从平台拉模型文件 + 描述文件，写到本机模型目录并热加载 ----
     if (res == "yolo_model_push")
     {
-        std::string url, sidecar_url, rtoken, file_name, sidecar_name;
+        std::string url, sidecar_url, rtoken, file_name, sidecar_name, kind, key;
         JsonStr(args_json, "url", &url);
         JsonStr(args_json, "sidecar_url", &sidecar_url);
         JsonStr(args_json, "token", &rtoken);
         JsonStr(args_json, "name", &file_name);
         JsonStr(args_json, "sidecar", &sidecar_name);
+        JsonStr(args_json, "kind", &kind);
+        JsonStr(args_json, "key", &key);
         Result r;
-        if (url.empty() || sidecar_url.empty() || file_name.empty() || sidecar_name.empty())
+        if (url.empty())
         {
-            r.error = "缺少模型地址/描述地址/文件名";
+            r.error = "缺少模型地址";
             return r;
         }
         const auto safe_name = [](const std::string &text) -> bool
@@ -1186,7 +1435,115 @@ Result Fetch(const std::string &res, const std::string &args_json)
                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
                    == std::string::npos;
         };
-        if (!safe_name(file_name) || !safe_name(sidecar_name))
+
+        // §5.3.3 通道 B：没有 sidecar_url、带 kind/key 表示「设备把本地模型推给平台」
+        // （res 与通道 A 同名，靠 args 形态区分）。
+        if (sidecar_url.empty())
+        {
+            if (kind.empty() || key.empty())
+            {
+                r.error = "缺少模型地址/描述地址/文件名";
+                return r;
+            }
+            if (key.size() > 64 ||
+                key.find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-") !=
+                    std::string::npos)
+            {
+                r.error = "模型 key 不合法";
+                return r;
+            }
+            const std::vector<std::string> dirs = {
+                Env("JXG_YOLO_MODELS_DIR", jxg_paths::Install() + "/share/jxg_yolo/models"),
+                Env("JXG_YOLO_MODELS_SRC", jxg_paths::RosWs() + "/src/jxg_yolo/models"),
+            };
+            const auto file_exists = [](const std::string &path) -> bool
+            {
+                std::ifstream f(path, std::ios::binary);
+                return f.good();
+            };
+            const auto safe_component = [](const std::string &text) -> bool
+            {
+                return !text.empty() && text.size() <= 128 && text[0] != '.' &&
+                       text.find("..") == std::string::npos &&
+                       text.find_first_not_of(
+                           "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:")
+                           == std::string::npos;
+            };
+            // 平台 registry 的 key 可能是 model_id（如 fire-smoke-320-npu），
+            // 也可能是文件名。先按文件名找，找不到再查 /models 映射出 file。
+            std::string file = key;
+            std::string path;
+            for (const auto &dir : dirs)
+            {
+                const std::string candidate = dir + "/" + file;
+                if (safe_component(file) && file_exists(candidate)) { path = candidate; break; }
+            }
+            if (path.empty())
+            {
+                const Result reg = JsonResult(
+                    Env("JXG_YOLO_API", "http://127.0.0.1:9123") + "/models");
+                if (reg.ok)
+                {
+                    const std::string needle = "\"id\":\"" + key + "\"";
+                    const size_t hit = reg.json.find(needle);
+                    if (hit != std::string::npos)
+                    {
+                        const size_t fpos = reg.json.rfind("\"file\":\"", hit);
+                        if (fpos != std::string::npos)
+                        {
+                            const size_t start = fpos + 8;
+                            const size_t end = reg.json.find('"', start);
+                            if (end != std::string::npos && safe_name(reg.json.substr(start, end - start)))
+                                file = reg.json.substr(start, end - start);
+                        }
+                    }
+                }
+            }
+            const char *exts[] = {"", ".rknn", ".onnx", ".pt", ".bin"};
+            for (const auto &dir : dirs)
+            {
+                if (!path.empty()) break;
+                for (const char *ext : exts)
+                {
+                    const std::string candidate = dir + "/" + file + ext;
+                    if (file_exists(candidate)) { path = candidate; break; }
+                }
+            }
+            if (path.empty())
+            {
+                r.error = "本机模型文件不存在: " + key;
+                return r;
+            }
+            std::ifstream f(path, std::ios::binary | std::ios::ate);
+            if (!f) { r.error = "读取模型文件失败"; return r; }
+            const std::streamoff size = f.tellg();
+            if (size <= 0 || size > 256LL * 1024 * 1024)
+            {
+                r.error = "模型文件大小非法";
+                return r;
+            }
+            std::string body(static_cast<size_t>(size), '\0');
+            f.seekg(0);
+            if (!f.read(&body[0], size)) { r.error = "读取模型文件失败"; return r; }
+            Response sent;
+            const std::string auth = rtoken.empty() ? std::string()
+                                                    : ("X-Robot-Token: " + rtoken + "\r\n");
+            if (!HttpCall(url, "POST", body, "application/octet-stream", 180000,
+                          &sent, &r.error, auth)) return r;
+            if (!StatusOk(sent.status))
+            {
+                r.error = "平台返回 HTTP " + std::to_string(sent.status);
+                return r;
+            }
+            r.json = "{\"ok\":true,\"file\":\"" + JsonEscape(file)
+                   + "\",\"size\":" + std::to_string(body.size()) + "}";
+            r.ok = true;
+            return r;
+        }
+
+        if (file_name.empty() || sidecar_name.empty() || !safe_name(file_name) ||
+            !safe_name(sidecar_name))
         {
             r.error = "模型文件名不合法";
             return r;
@@ -1320,9 +1677,9 @@ Result Fetch(const std::string &res, const std::string &args_json)
             r.error = "缺少推流地址/令牌";
             return r;
         }
-        // enforce 模式下平台只认每设备令牌；平台下发的可能是全局令牌，
-        // 优先用本机 registered 时保存的设备令牌，回落才用下发的
-        const std::string auth = platform_bridge::PlatformTokenOr(rtoken);
+        // v2.3 §12.6：whip_start 下发的是一次性推流令牌，必须原样用；
+        // 只有字段缺失时才回落到 registered 保存的设备令牌。
+        const std::string auth = rtoken.empty() ? platform_bridge::PlatformToken() : rtoken;
         std::string err;
         if (!whip_stream::Open(stream, url, auth, &err))
         {
@@ -1433,13 +1790,14 @@ Result Fetch(const std::string &res, const std::string &args_json)
         int ch = sch.empty() ? 1 : std::atoi(sch.c_str());
         if (hz < 8000 || hz > 48000) hz = 16000;
         if (ch < 1 || ch > 2) ch = 1;
-        const std::string dev = Env("JXG_SAY_DEV", "plughw:2,0");
+        const std::string dev = Env("JXG_SAY_DEV", "plughw:CARD=rockchipes8388,DEV=0");
         char cmd[256];
         std::snprintf(cmd, sizeof(cmd),
                       "aplay -q --buffer-time=400000 --period-time=50000 -t raw -f S16_LE -r %d -c %d -D %s 2>/dev/null",
                       hz, ch, dev.c_str());
+        SayWriterEnsure();
         std::lock_guard<std::mutex> g(g_say_mu);
-        if (g_say_pipe) { pclose(g_say_pipe); g_say_pipe = nullptr; }
+        SayPipeCloseLocked();
         g_say_pipe = popen(cmd, "w");
         if (!g_say_pipe) { r.error = "无法启动音频播放"; return r; }
         r.json = "{\"ok\":true,\"rate\":" + std::to_string(hz) +
@@ -1454,21 +1812,31 @@ Result Fetch(const std::string &res, const std::string &args_json)
         JsonStr(args_json, "data", &b64);
         const std::string pcm = DecodeBase64(b64);
         Result r;
-        std::lock_guard<std::mutex> g(g_say_mu);
-        if (!g_say_pipe) { r.error = "音频流未启动"; return r; }
-        if (!pcm.empty()) {
-            fwrite(pcm.data(), 1, pcm.size(), g_say_pipe);
-            fflush(g_say_pipe);
+        bool dropped = false;
+        {
+            std::lock_guard<std::mutex> g(g_say_mu);
+            if (!g_say_pipe) { r.error = "音频流未启动"; return r; }
+            if (!pcm.empty()) {
+                if (g_say_queue.size() >= kSayQueueMax) {
+                    dropped = true;  // 背压：丢弃新块而不是阻塞读循环
+                } else {
+                    g_say_queue.push_back(pcm);
+                }
+            }
         }
-        r.json = "{\"ok\":true,\"bytes\":" + std::to_string(pcm.size()) + "}";
+        g_say_cv.notify_one();
+        r.json = "{\"ok\":true,\"bytes\":" + std::to_string(pcm.size())
+               + ",\"dropped\":" + (dropped ? "true" : "false") + "}";
         r.ok = true;
         return r;
     }
 
     if (res == "voice_stream_stop")
     {
-        std::lock_guard<std::mutex> g(g_say_mu);
-        if (g_say_pipe) { pclose(g_say_pipe); g_say_pipe = nullptr; }
+        {
+            std::lock_guard<std::mutex> g(g_say_mu);
+            SayPipeCloseLocked();
+        }
         Result r;
         r.json = "{\"ok\":true}";
         r.ok = true;
@@ -1520,6 +1888,230 @@ Result Fetch(const std::string &res, const std::string &args_json)
             return r;
         }
         r.json = platform_bridge::RelayStateJson();
+        r.ok = true;
+        return r;
+    }
+
+    // ── 人员库代理（v2.4 §3.9 preset_sync/person_api）──
+    // 平台不直连设备 8088，把 path/method/query/body 交过来由本机转发。
+    if (res == "person_api")
+    {
+        std::string path, method, query, body;
+        JsonStr(args_json, "path", &path);
+        JsonStr(args_json, "method", &method);
+        JsonStr(args_json, "query", &query);
+        JsonStr(args_json, "body", &body);
+        Result r;
+        // 只允许 /api/person 前缀，防越权重放任意本地接口
+        if (path.empty() || path.rfind("/api/person", 0) != 0
+            || path.find("..") != std::string::npos)
+        {
+            r.error = "path 必须是 /api/person 开头";
+            return r;
+        }
+        std::string m = method.empty() ? "GET" : method;
+        for (char &c : m) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (m != "GET" && m != "POST" && m != "PUT" && m != "DELETE")
+        {
+            r.error = "method 不支持";
+            return r;
+        }
+        std::string url = WebBase() + path;
+        if (!query.empty()) url += (query[0] == '?' ? query : "?" + query);
+        return JsonResult(url, m, body, body.empty() ? std::string() : "application/json", 30000);
+    }
+
+    // ── 视频预设同步（v2.4 §3.9 preset_sync）──
+    // 平台按机型下发「该推几路」，设备据此开/关 WHIP 推流管道。
+    if (res == "preset_sync")
+    {
+        std::string streams_raw;
+        if (!JsonRaw(args_json, "streams", &streams_raw)) streams_raw = "[]";
+        Result r;
+        std::string applied;
+        int n = 0;
+        std::string err;
+        if (!platform_bridge::ApplyVideoPresets(streams_raw, &n, &err))
+        {
+            r.error = err.empty() ? "应用视频预设失败" : err;
+            return r;
+        }
+        r.json = "{\"ok\":true,\"applied\":" + std::to_string(n) + "}";
+        r.ok = true;
+        return r;
+    }
+
+    // ── ROS 订阅流（v2.4 §3.7 ros_sub / ros_unsub）──
+    // 起 ros2 topic echo 常驻子进程，逐条把 YAML 文本交给 platform_bridge
+    // 以 ros_msg 帧上行；ros_unsub 停止。平台按 (sn, sub_id) 路由。
+    if (res == "ros_sub")
+    {
+        std::string sub_id, topic, type;
+        JsonStr(args_json, "sub_id", &sub_id);
+        JsonStr(args_json, "topic", &topic);
+        JsonStr(args_json, "type", &type);
+        Result r;
+        if (sub_id.empty() || !IsRosName(topic))
+        {
+            r.error = "sub_id/topic 不合法";
+            return r;
+        }
+        std::string err;
+        if (!platform_bridge::RosSubStart(sub_id, topic, type, &err))
+        {
+            r.error = err.empty() ? "订阅启动失败" : err;
+            return r;
+        }
+        r.json = "{\"ok\":true,\"sub_id\":\"" + JsonEscape(sub_id)
+               + "\",\"topic\":\"" + JsonEscape(topic) + "\"}";
+        r.ok = true;
+        return r;
+    }
+    if (res == "ros_unsub")
+    {
+        std::string sub_id;
+        JsonStr(args_json, "sub_id", &sub_id);
+        Result r;
+        platform_bridge::RosSubStop(sub_id);
+        r.json = "{\"ok\":true,\"sub_id\":\"" + JsonEscape(sub_id) + "\"}";
+        r.ok = true;
+        return r;
+    }
+
+    // ── 音量（v2.4 §3.9 相机红外与音频 audio_volume）──
+    // 读写同一个 res：无 percent/mute 参数=读；带参数=设置。
+    // 协议要求参数是字符串（"60"/"0"），数字也做兼容。
+    if (res == "audio_volume")
+    {
+        Result r;
+        std::string percent, mute;
+        const bool has_percent = JsonStr(args_json, "percent", &percent) && !percent.empty();
+        const bool has_mute = JsonStr(args_json, "mute", &mute) && !mute.empty();
+        if (!has_percent && !has_mute)
+        {
+            r.json = platform_bridge::AudioVolumeJson();
+            r.ok = true;
+            return r;
+        }
+        std::string err;
+        if (!platform_bridge::SetAudioVolume(has_percent ? percent : std::string(),
+                                            has_mute ? mute : std::string(), &err))
+        {
+            r.error = err.empty() ? "设置音量失败" : err;
+            return r;
+        }
+        r.json = platform_bridge::AudioVolumeJson();
+        r.ok = true;
+        return r;
+    }
+
+    // ── 任务取消播报（v2.4 §3.7 voice_cancel）──
+    // 语义与 voice_stop 不同：先立刻静音，再由设备本地合成播报「平台任务已取消」。
+    if (res == "voice_cancel")
+    {
+        Result r;
+        platform_bridge::VoiceCancelAnnounce();
+        r.json = "{\"ok\":true,\"cancelled\":true}";
+        r.ok = true;
+        return r;
+    }
+
+    // ── H.265 增量拉流（v2.3 §3.9 h265_pull）──
+    // 平台经桥下发 {since}，本进程在本机 8088 上拉取增量记录流后原样上行。
+    // since=0 表示从最近 IDR 起播；无新帧时上游返回 len=0 心跳记录（非空），
+    // 因此这里不会误判成「大脑未返回数据」。
+    if (res == "h265_pull")
+    {
+        std::string since_text;
+        JsonStr(args_json, "since", &since_text);
+        int since = 0;
+        if (!since_text.empty()) EncodeNumber(since_text, &since);
+        if (since < 0) since = 0;
+        Result r = BinResult(web + "/api/camera/h265/pull?since=" + std::to_string(since)
+                                 + "&src=color",
+                             "application/octet-stream", 4000);
+        return r;
+    }
+
+    // ── H.265 主动推送（v2.4 §3.9 h265_push_start）──
+    // 平台只下发 {url, token}，码流由本进程自行 HTTP 外拨到平台文件面，
+    // 不经桥、不塞 data_resp。每通道一个常驻线程，stop 时置位并 join。
+    if (res == "h265_push_start")
+    {
+        std::string url, rtoken, stream;
+        JsonStr(args_json, "url", &url);
+        JsonStr(args_json, "token", &rtoken);
+        JsonStr(args_json, "stream", &stream);
+        if (stream.empty()) stream = "color";
+        Result r;
+        if (url.empty() || rtoken.empty())
+        {
+            r.error = "缺少推送地址/令牌";
+            return r;
+        }
+        std::string err;
+        if (!StartPush(g_h265_push, stream,
+                       [stream, url, rtoken](PushHandle *job) {
+                           H265PushLoop(stream, url, rtoken, job);
+                       },
+                       &err))
+        {
+            r.error = err;
+            return r;
+        }
+        r.json = "{\"ok\":true,\"stream\":\"" + JsonEscape(stream) + "\"}";
+        r.ok = true;
+        return r;
+    }
+
+    if (res == "h265_push_stop")
+    {
+        std::string stream;
+        JsonStr(args_json, "stream", &stream);
+        StopPush(g_h265_push, stream, stream.empty());
+        Result r;
+        r.json = "{\"ok\":true}";
+        r.ok = true;
+        return r;
+    }
+
+    // ── YOLO 识别画面主动推送（v2.4 §3.9 yolo_push_start）──
+    // 平台下发 {url, token, slot}，本进程循环取 /api/yolo/frame 后按记录流外拨。
+    if (res == "yolo_push_start")
+    {
+        std::string url, rtoken, slot;
+        JsonStr(args_json, "url", &url);
+        JsonStr(args_json, "token", &rtoken);
+        JsonStr(args_json, "slot", &slot);
+        if (slot.empty()) slot = "s1";
+        Result r;
+        if (url.empty() || rtoken.empty())
+        {
+            r.error = "缺少推送地址/令牌";
+            return r;
+        }
+        std::string err;
+        if (!StartPush(g_yolo_push, slot,
+                       [slot, url, rtoken](PushHandle *job) {
+                           YoloPushLoop(slot, url, rtoken, job);
+                       },
+                       &err))
+        {
+            r.error = err;
+            return r;
+        }
+        r.json = "{\"ok\":true,\"slot\":\"" + JsonEscape(slot) + "\"}";
+        r.ok = true;
+        return r;
+    }
+
+    if (res == "yolo_push_stop")
+    {
+        std::string slot;
+        JsonStr(args_json, "slot", &slot);
+        StopPush(g_yolo_push, slot, slot.empty());
+        Result r;
+        r.json = "{\"ok\":true}";
         r.ok = true;
         return r;
     }

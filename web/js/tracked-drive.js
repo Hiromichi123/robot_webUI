@@ -282,8 +282,8 @@ setInterval(() => {
   } else if (pending && now - requestedAt > ENABLE_ACK_TIMEOUT_MS) {
     stop(true);
     status.textContent = '底盘使能超时';
-  } else if (enabled && now - lastVelocityAt >= 100) {
-    // 2026-12-06: 速度限频 10Hz(100ms),底盘看门狗 1.2s,10Hz 足够且显著降低 WS 拥塞。
+  } else if (enabled && now - lastVelocityAt >= 50) {
+    // 2026-12-08: 限频 10Hz(100ms)->20Hz(50ms),提升跟手度;速度帧仅60字节,20Hz=1.2KB/s,拥塞实为点云非速度帧。
     lastVelocityAt = now;
     publishVelocity();
   }

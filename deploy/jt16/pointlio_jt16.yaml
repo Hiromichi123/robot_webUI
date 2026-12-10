@@ -26,6 +26,8 @@
       timestamp_unit: 0
       blind: 0.5
     mapping:
+      fixed_lidar_height_enabled: true
+      fixed_lidar_height_m: 0.5
       imu_en: true
       extrinsic_est_en: false
       imu_time_inte: 0.005

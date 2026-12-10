@@ -1,0 +1,200 @@
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -15,12 +15,32 @@
+ #include <nav_msgs/msg/path.hpp>
+ 
+ #include "li_initialization.h"
++#include "fixed_height_constraint.hpp"
++#include <utility>
+ 
+ using namespace std;
+ 
+ #define PUBFRAME_PERIOD (20)
+ 
+ const float MOV_THRESHOLD = 1.5f;
++
++point_lio::FixedHeightConstraint fixed_height;
++template<class Filter,class... Args>
++void predict_at_fixed_height(Filter& filter,Args&&... args) {
++    filter.predict(std::forward<Args>(args)...);
++    fixed_height.apply(filter);
++}
++template<class Filter>
++bool update_lidar_at_fixed_height(Filter& filter) {
++    const bool valid=filter.update_iterated_dyn_share_modified();
++    fixed_height.apply(filter);
++    return valid;
++}
++template<class Filter>
++void update_imu_at_fixed_height(Filter& filter) {
++    filter.update_iterated_dyn_share_IMU();
++    fixed_height.apply(filter);
++}
+ 
+ string root_dir = ROOT_DIR;
+ 
+@@ -349,6 +369,11 @@
+ 
+   // Fixed for this process lifetime; no hot switching of queue policy.
+   rcl_interfaces::msg::ParameterDescriptor input_fixed; input_fixed.read_only=true;
++  fixed_height.enabled=nh->declare_parameter<bool>("mapping.fixed_lidar_height_enabled",false,input_fixed);
++  fixed_height.height_m=nh->declare_parameter<double>("mapping.fixed_lidar_height_m",.5,input_fixed);
++  fixed_height.validate();
++  fixed_height.apply(kf_input);fixed_height.apply(kf_output);
++  if (fixed_height.enabled) RCLCPP_WARN(LOGGER,"Flat-ground constraint: lidar/IMU height fixed at %.3f m; vertical velocity fixed at zero",fixed_height.height_m);
+   latest_lidar_only=nh->declare_parameter<bool>("latest_lidar_only",true,input_fixed);
+   max_lidar_input_age_s=nh->declare_parameter<double>("max_lidar_input_age_s",.30,input_fixed);
+   max_lidar_gap_s=nh->declare_parameter<double>("max_lidar_integration_gap_s",.50,input_fixed);
+@@ -520,6 +545,7 @@
+           continue;
+         }
+       }
++      fixed_height.apply(kf_input);fixed_height.apply(kf_output);
+       /*** initialize the map ***/
+       if (!init_map) {
+         feats_down_world->resize(feats_undistort->size());
+@@ -636,7 +662,7 @@
+ 
+                 /*** covariance update ***/
+                 double dt = get_time_sec(imu_next.header.stamp) - time_predict_last_const;
+-                kf_output.predict(dt, Q_output, input_in, true, false);
++                predict_at_fixed_height(kf_output,dt, Q_output, input_in, true, false);
+                 time_predict_last_const = get_time_sec(imu_next.header.stamp);  // big problem
+ 
+                 {
+@@ -646,11 +672,11 @@
+                     time_update_last = get_time_sec(imu_next.header.stamp);
+                     double propag_imu_start = omp_get_wtime();
+ 
+-                    kf_output.predict(dt_cov, Q_output, input_in, false, true);
++                    predict_at_fixed_height(kf_output,dt_cov, Q_output, input_in, false, true);
+ 
+                     propag_time += omp_get_wtime() - propag_imu_start;
+                     double solve_imu_start = omp_get_wtime();
+-                    kf_output.update_iterated_dyn_share_IMU();
++                    update_imu_at_fixed_height(kf_output);
+                     solve_time += omp_get_wtime() - solve_imu_start;
+                   }
+                 }
+@@ -670,11 +696,11 @@
+             if (!prop_at_freq_of_imu) {
+               double dt_cov = time_current - time_update_last;
+               if (dt_cov > 0.0) {
+-                kf_output.predict(dt_cov, Q_output, input_in, false, true);
++                predict_at_fixed_height(kf_output,dt_cov, Q_output, input_in, false, true);
+                 time_update_last = time_current;
+               }
+             }
+-            kf_output.predict(dt, Q_output, input_in, true, false);
++            predict_at_fixed_height(kf_output,dt, Q_output, input_in, true, false);
+             propag_time += omp_get_wtime() - propag_state_start;
+             time_predict_last_const = time_current;
+             double t_update_start = omp_get_wtime();
+@@ -684,7 +710,7 @@
+               idx += time_seq[k];
+               continue;
+             }
+-            if (!kf_output.update_iterated_dyn_share_modified()) {
++            if (!update_lidar_at_fixed_height(kf_output)) {
+               idx = idx + time_seq[k];
+               continue;
+             }
+@@ -759,10 +785,10 @@
+                 {
+                   double dt_cov = time_current - time_update_last;
+                   if (dt_cov > 0.0) {
+-                    kf_output.predict(dt_cov, Q_output, input_in, false, true);
++                    predict_at_fixed_height(kf_output,dt_cov, Q_output, input_in, false, true);
+                     time_update_last = time_current;
+                   }
+-                  kf_output.predict(dt, Q_output, input_in, true, false);
++                  predict_at_fixed_height(kf_output,dt, Q_output, input_in, true, false);
+                 }
+ 
+                 time_predict_last_const = time_current;
+@@ -772,7 +798,7 @@
+                 acc_avr << imu_next.linear_acceleration.x, imu_next.linear_acceleration.y,
+                   imu_next.linear_acceleration.z;
+                 // acc_avr_norm = acc_avr * G_m_s2 / acc_norm;
+-                kf_output.update_iterated_dyn_share_IMU();
++                update_imu_at_fixed_height(kf_output);
+                 imu_deque.pop_front();
+                 if (imu_deque.empty()) break;
+                 imu_last = imu_next;
+@@ -829,10 +855,10 @@
+ 
+               double dt_cov = get_time_sec(imu_last.header.stamp) - time_update_last;
+               if (dt_cov > 0.0) {
+-                kf_input.predict(dt_cov, Q_input, input_in, false, true);
++                predict_at_fixed_height(kf_input,dt_cov, Q_input, input_in, false, true);
+                 time_update_last = get_time_sec(imu_last.header.stamp);  //time_current;
+               }
+-              kf_input.predict(dt, Q_input, input_in, true, false);
++              predict_at_fixed_height(kf_input,dt, Q_input, input_in, true, false);
+               t_last = get_time_sec(imu_last.header.stamp);
+               imu_prop_cov = true;
+ 
+@@ -851,11 +877,11 @@
+             if (!prop_at_freq_of_imu) {
+               double dt_cov = time_current - time_update_last;
+               if (dt_cov > 0.0) {
+-                kf_input.predict(dt_cov, Q_input, input_in, false, true);
++                predict_at_fixed_height(kf_input,dt_cov, Q_input, input_in, false, true);
+                 time_update_last = time_current;
+               }
+             }
+-            kf_input.predict(dt, Q_input, input_in, true, false);
++            predict_at_fixed_height(kf_input,dt, Q_input, input_in, true, false);
+ 
+             propag_time += omp_get_wtime() - propag_start;
+ 
+@@ -867,7 +893,7 @@
+               idx += time_seq[k];
+               continue;
+             }
+-            if (!kf_input.update_iterated_dyn_share_modified()) {
++            if (!update_lidar_at_fixed_height(kf_input)) {
+               idx = idx + time_seq[k];
+               continue;
+             }
+@@ -938,10 +964,10 @@
+ 
+                 double dt_cov = time_current - time_update_last;
+                 if (dt_cov > 0.0) {
+-                  // kf_input.predict(dt_cov, Q_input, input_in, false, true);
++                  // predict_at_fixed_height(kf_input,dt_cov, Q_input, input_in, false, true);
+                   time_update_last = get_time_sec(imu_next.header.stamp);  //time_current;
+                 }
+-                // kf_input.predict(dt, Q_input, input_in, true, false);
++                // predict_at_fixed_height(kf_input,dt, Q_input, input_in, true, false);
+ 
+                 t_last = get_time_sec(imu_next.header.stamp);
+ 
+--- /dev/null
++++ b/include/fixed_height_constraint.hpp
+@@ -0,0 +1,25 @@
++#pragma once
++#include <cmath>
++#include <stdexcept>
++namespace point_lio {
++struct FixedHeightConstraint {
++    bool enabled{false};
++    double height_m{.5};
++    void validate() const {
++        if (!std::isfinite(height_m)||height_m<=0||height_m>3)
++            throw std::invalid_argument("fixed lidar height must be in (0,3] metres");
++    }
++    template<class Filter> void apply(Filter& filter) const {
++        if (!enabled) return;
++        filter.x_.pos(2)=height_m;
++        filter.x_.vel(2)=0.;
++        // Both Point-LIO states use position[0:3], velocity[12:15].
++        // Remove forbidden Z cross-covariance before the next measurement update.
++        for (int index : {2,14}) {
++            filter.P_.row(index).setZero();
++            filter.P_.col(index).setZero();
++            filter.P_(index,index)=1e-6;
++        }
++    }
++};
++}

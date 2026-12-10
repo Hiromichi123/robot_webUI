@@ -98,6 +98,9 @@ message(STATUS "ZSTD lib: ${ZSTD_LIB}")
 # ---- Rockchip MPP (H.265 硬编推流, 源码安装至 /usr/local, 见 h265-video-plan.md §4.1) ----
 # 未安装时仍可编译(H.265 端点回 503, 前端自动回退 MJPEG)
 find_library(MPP_LIB NAMES rockchip_mpp HINTS /usr/local/lib)
+# 平台 v2.3 的 WHIP 入口可能是 https://<平台域>/api/robot/whip/...，
+# 自带的 TCP HTTP 客户端不支持 TLS，这里用系统 libcurl 兜底 https。
+find_library(CURL_LIB NAMES curl PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
 if(MPP_LIB)
     message(STATUS "MPP lib: ${MPP_LIB}")
 else()
@@ -125,15 +128,25 @@ set(GST_INCLUDE_DIRS
     /usr/include/gstreamer-1.0
     /usr/include/glib-2.0
     /usr/lib/aarch64-linux-gnu/glib-2.0/include)
-find_library(GST_LIB NAMES gstreamer-1.0 HINTS /usr/lib/aarch64-linux-gnu)
-find_library(GSTAPP_LIB NAMES gstapp-1.0 HINTS /usr/lib/aarch64-linux-gnu)
-find_library(GSTSDP_LIB NAMES gstsdp-1.0 HINTS /usr/lib/aarch64-linux-gnu)
-find_library(GSTWEBRTC_LIB NAMES gstwebrtc-1.0 HINTS /usr/lib/aarch64-linux-gnu)
+# 2026-12-09: 全部用 NO_DEFAULT_PATH 强制系统版。原先 HINTS 会让 CMake 优先在
+# CONDA_PREFIX/lib 里找到 conda 的 1.26 版 libgstreamer-1.0.so，与系统 1.24 混链，
+# 报 g_sort_array undefined（glib 版本不匹配）。
+find_library(GST_LIB NAMES gstreamer-1.0 PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
+find_library(GSTAPP_LIB NAMES gstapp-1.0 PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
+find_library(GSTSDP_LIB NAMES gstsdp-1.0 PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
+find_library(GSTWEBRTC_LIB NAMES gstwebrtc-1.0 PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
 find_library(GSTVIDEO_LIB NAMES gstvideo-1.0 PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
 # 显式指定系统版 gst 基础库绝对路径, 避免链接器解析到 conda 的 1.26 旧版
 find_library(GSTBASE_LIB NAMES gstbase-1.0 PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
 find_library(GSTAUDIO_LIB NAMES gstaudio-1.0 PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
 find_library(GSTPBUTILS_LIB NAMES gstpbutils-1.0 PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
+# 2026-12-09: glib/gobject 也必须用系统版。conda 的 libglib-2.0.so 要求符号版本
+# PCRE2_10.47, 而系统 pcre2 只有 10.42, 混链会报 pcre2_*_8@PCRE2_10.47 undefined
+find_library(GLIB2_LIB NAMES glib-2.0 PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
+find_library(GOBJECT_LIB NAMES gobject-2.0 PATHS /usr/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
+if(NOT GLIB2_LIB OR NOT GOBJECT_LIB)
+    message(FATAL_ERROR "找不到系统 glib-2.0/gobject-2.0: apt install -y libglib2.0-dev")
+endif()
 if(NOT GST_LIB OR NOT GSTAPP_LIB OR NOT GSTSDP_LIB OR NOT GSTWEBRTC_LIB)
     message(FATAL_ERROR "找不到 GStreamer 开发库: apt install -y libgstreamer1.0-dev libgstreamer-plugins-bad1.0-dev gstreamer1.0-nice")
 endif()
@@ -182,11 +195,15 @@ target_link_libraries(web_server PRIVATE
     ${GSTBASE_LIB}
     ${GSTAUDIO_LIB}
     ${GSTPBUTILS_LIB}
-    gobject-2.0
-    glib-2.0
+    ${GOBJECT_LIB}
+    ${GLIB2_LIB}
     ${ALSA_LIB}
     ${VOSK_LIB}
+    ${CURL_LIB}
 )
+if(CURL_LIB)
+    target_compile_definitions(web_server PRIVATE JXG_HAVE_CURL=1)
+endif()
 # libvosk.so 位于 micromamba 环境内, 运行时靠 RPATH 定位
 set_target_properties(web_server PROPERTIES
     BUILD_RPATH "${VOSK_DIR}"

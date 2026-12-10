@@ -12,6 +12,8 @@
 #include "bms_ble.hpp"
 #include "board_ops.hpp"
 #include "brain_proxy.hpp"
+#include "whip_stream.hpp"
+#include "voice_bridge.hpp"
 
 // web_server_main.cpp 提供:执行一条 rc 子命令并返回当前状态快照
 // (回到 {"ok","action","msg","info","list"}),供平台 ops 同步取用
@@ -27,10 +29,13 @@ std::string RcOpsJson(const std::string &text);
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <signal.h>
+#include <csignal>
 #include <ctime>
 #include <deque>
 #include <mutex>
 #include <map>
+#include <memory>
 #include <string>
 #include <sstream>
 #include <thread>
@@ -111,6 +116,13 @@ inline int64_t NowMs()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                Clock::now().time_since_epoch()).count();
+}
+
+// 协议 v2.3 的 hello/telemetry 需要设备时间戳(秒)
+double EpochSeconds()
+{
+    using namespace std::chrono;
+    return duration_cast<duration<double>>(system_clock::now().time_since_epoch()).count();
 }
 
 // 刷新控制权: 800ms 内有 teleop 视为平台在控
@@ -556,6 +568,17 @@ std::string TelemetryFrame()
     JsonGetStr(posture, "posture", posture_name);
     JsonGetBool(posture, "motors_ready", motors_ready);
 
+    // 协议 v2.3：agv 的状态枚举是 idle/moving/navigating/docking/docked。
+    // 履带车没有 /rl_real/posture（无发布者），按速度与急停闩锁判定即可；
+    // 其余机型保留四足原有的 FSM 映射。
+    std::string model;
+    { std::lock_guard<std::mutex> lk(g_cfg_mu); model = g_cfg.model; }
+    bool estop = false;
+    { std::lock_guard<std::mutex> lk(g_arm_mu); estop = g_estop_latched; }
+    const std::string state = estop ? "estop"
+        : (model == "agv" ? (speed > 0.05 ? "moving" : "idle")
+                          : StateName(fsm, speed));
+
     std::string f;
     f.reserve(1600);
     f += "{\"type\":\"telemetry\"";
@@ -564,7 +587,8 @@ std::string TelemetryFrame()
     f += ",\"y\":" + Num(y);
     f += ",\"yaw\":" + Num(yaw);
     f += ",\"speed\":" + Num(speed);
-    f += ",\"state\":\"" + StateName(fsm, speed) + "\"";
+    f += ",\"state\":\"" + state + "\"";
+    f += ",\"ts\":" + Num(EpochSeconds());
     f += ",\"extra\":{\"voltage\":" + Num(bms.voltage);
     f += ",\"current\":" + Num(bms.current);
     f += ",\"roll\":" + Num(roll);
@@ -1176,10 +1200,32 @@ std::mutex             g_brief_mu;
 std::map<int, std::string> g_brief_scripts;
 
 void HandleLine(int fd, const std::string &line, const VelFn &vel,
-                const CommandFn &command, Nav &nav)
+                const CommandFn &command, Nav &nav, bool *saw_welcome)
 {
     std::string type;
     if (!JsonGetStr(line, "type", type)) return;
+
+    // 协议 v2.3 §1.1：平台连上后先发 welcome，设备收到后才发 hello。
+    if (type == "welcome")
+    {
+        if (saw_welcome) *saw_welcome = true;
+        std::string server;
+        JsonGetStr(line, "server", server);
+        ConnLog("收到平台 welcome" + (server.empty() ? std::string() : " (" + server + ")"));
+        return;
+    }
+    // 鉴权/协议错误（如 AUTH_FAILED）必须落日志，否则现场只看到反复掉线。
+    if (type == "error")
+    {
+        std::string code, message;
+        JsonGetStr(line, "code", code);
+        JsonGetStr(line, "message", message);
+        ConnLog("平台错误 " + (code.empty() ? std::string("-") : code)
+                + (message.empty() ? std::string() : ": " + message));
+        return;
+    }
+    // 平台每 120 次心跳补发一次校时；设备时间戳直接用本机时钟，这里只记录。
+    if (type == "time_sync") return;
 
     // 平台下发任务前推送的交底脚本：缓存后供 /briefing/play 直接播放
     if (type == "briefing_script")
@@ -1296,7 +1342,9 @@ void HandleLine(int fd, const std::string &line, const VelFn &vel,
     }
     if (type != "command") return;
 
-    const std::string cmd_id = JsonIdText(line, "cmd_id");
+    // v2.3 文档的 whip_start 示例用 "id" 而不是 "cmd_id"，两种都接受。
+    std::string cmd_id = JsonIdText(line, "cmd_id");
+    if (cmd_id.empty()) cmd_id = JsonIdText(line, "id");
     std::string cmd;
     JsonGetStr(line, "cmd", cmd);
 
@@ -1308,8 +1356,10 @@ void HandleLine(int fd, const std::string &line, const VelFn &vel,
     double a = 0.0, b = 0.0;
     if (cmd == "teleop")
     {
+        // v2.3：转向轴统一用 yaw_rate，wz 作为旧别名继续兼容；
+        // 履带车(agv)只有 vx/yaw_rate 两个轴，vy/vz 由平台过滤后不会下发。
         JsonGetNum(args_raw, "vx", a);
-        JsonGetNum(args_raw, "wz", b);
+        if (!JsonGetNum(args_raw, "yaw_rate", b)) JsonGetNum(args_raw, "wz", b);
         // 控制权仲裁(方案B): 任何 teleop 速度帧都算平台在控, web 侧据此让位。
         g_remote_last_teleop_ms.store(NowMs());
         RefreshRemoteActive();
@@ -1375,6 +1425,42 @@ void HandleLine(int fd, const std::string &line, const VelFn &vel,
     {
         // 本机无灯光执行机构
     }
+    else if (cmd == "behavior")
+    {
+        // v2.3 通用指令 {"name":"...","arg":...}。履带底盘只接受启停类命令，
+        // 四足的 getup/getdown/locomotion 等由控制器直接拒绝，这里提前拦截。
+        std::string name, arg, raw;
+        JsonGetStr(args_raw, "name", name);
+        if (JsonFindRaw(args_raw, "arg", raw) && raw != "null")
+        {
+            if (raw.size() >= 2 && raw.front() == '"')
+                arg = JsonUnescape(raw.substr(1, raw.size() - 2));
+            else
+                arg = raw;
+        }
+        static const char *kAllowed[] = {"enable", "disable", "vel_stop", "status"};
+        bool allowed = false;
+        for (const char *n : kAllowed)
+            if (name == n) { allowed = true; break; }
+        if (!allowed || !arg.empty())
+        {
+            SendAck(fd, cmd_id, false, "不支持的 behavior " + name);
+            return;
+        }
+        command(name);
+        SendAck(fd, cmd_id, true);
+        return;
+    }
+    else if (cmd == "whip_start" || cmd == "whip_close" || cmd == "whip_keyframe")
+    {
+        // §12：WHIP 建流/关流/关键帧都走 command(不是 data_req)。
+        // 平台下发 whip_close，内部资源名是 whip_stop。
+        const std::string res = (cmd == "whip_close") ? "whip_stop" : cmd;
+        const brain_proxy::Result r = brain_proxy::Fetch(
+            res, args_raw.empty() ? std::string("{}") : args_raw);
+        SendAck(fd, cmd_id, r.ok, r.ok ? std::string() : r.error);
+        return;
+    }
     else if (cmd == "nav_cancel")
     {
         if (nav.active)
@@ -1408,6 +1494,9 @@ void HandleLine(int fd, const std::string &line, const VelFn &vel,
     }
     else if (cmd == "dock")
     {
+        // dock 是协议里唯一的「长时指令」：必须先 ack，再回 result；
+        // 只回其中一个会让平台挂起到 90s 超时。
+        SendAck(fd, cmd_id, true);
         SendResult(fd, cmd_id, false, "未配置自动回桩");
         return;
     }
@@ -1426,6 +1515,9 @@ std::string HelloFrame(const Config &cfg)
     f += ",\"sn\":\"" + JsonEscape(cfg.sn) + "\"";
     f += ",\"name\":\"" + JsonEscape(cfg.name) + "\"";
     f += ",\"model\":\"" + JsonEscape(cfg.model) + "\"";
+    // v2.3 新增：仿真标识 + 设备时间戳
+    f += ",\"sim\":false";
+    f += ",\"ts\":" + Num(EpochSeconds());
     // 已配对设备带每设备令牌；未配对时带一次性配对码（平台校验后下发 token）
     const std::string token = AuthToken();
     if (!token.empty())
@@ -1441,6 +1533,33 @@ std::string HelloFrame(const Config &cfg)
     // 链路角色:同 SN 双链路时大脑置 "brain"(JXG_BRIDGE_ROLE),缺省为小脑控制链路
     if (const char *r = std::getenv("JXG_BRIDGE_ROLE"); r && *r)
         f += ",\"role\":\"" + JsonEscape(r) + "\"";
+
+    // §9 能力声明：平台据此过滤 teleop 轴与限值。不声明会回落到机型默认表；
+    // 这里主动声明履带车的真实轴/限值，避免平台按 agv 默认 2.5rad/s 下发。
+    const auto env_double = [](const char *key, double fallback) -> double
+    {
+        const char *v = std::getenv(key);
+        if (!v || !*v) return fallback;
+        const double parsed = std::atof(v);
+        return std::isfinite(parsed) && parsed > 0.0 ? parsed : fallback;
+    };
+    if (cfg.model == "agv")
+    {
+        const double max_speed = env_double("JXG_MOTION_MAX_SPEED", 0.7);
+        const double max_yaw   = env_double("JXG_MOTION_MAX_YAW_RATE", 0.7);
+        f += ",\"motion\":{\"dof\":2,\"axes\":[\"vx\",\"yaw_rate\"]";
+        f += ",\"max_speed\":" + Num(max_speed);
+        f += ",\"max_yaw_rate\":" + Num(max_yaw) + "}";
+        f += ",\"frames\":[\"local\"]";
+        f += ",\"sensors\":[\"camera:color\",\"camera:ir\",\"lidar\",\"imu\"]";
+    }
+    else
+    {
+        f += ",\"motion\":{\"dof\":2,\"axes\":[\"vx\",\"vy\",\"yaw_rate\"]";
+        f += ",\"max_speed\":1.5,\"max_yaw_rate\":1.2}";
+        f += ",\"frames\":[\"local\"]";
+        f += ",\"sensors\":[\"camera:color\",\"lidar\",\"imu\"]";
+    }
     f += ",\"version\":\"" + JsonEscape(cfg.version) + "\"}";
     return f;
 }
@@ -1624,14 +1743,13 @@ void ThreadMain(Config cfg, VelFn vel, CommandFn command)
 
         ConnLog("已连接 " + cfg.host + ":" + std::to_string(cfg.port) + ",sn=" + cfg.sn
             + (via_relay ? "（经对端中继）" : ""));
-        if (!SendLineLocked(fd, HelloFrame(cfg)))
-        {
-            g_connected.store(false);
-            ::close(fd);
-            WaitRun(3000);
-            continue;
-        }
-        g_connected.store(true);
+        // §1.1：连上后等平台先发 welcome，再发 hello（10s 内）。
+        // 抢发 hello 会被 start_multiplexed 的首字节分流误判，v2.3 明确禁止。
+        // 兼容没有 welcome 的旧平台：5s 收不到就仍发 hello，避免永久空等。
+        bool hello_sent = false;
+        bool saw_welcome = false;
+        const auto connected_at = Clock::now();
+        g_connected.store(false);
         g_send_fd.store(fd);
 
         // PTY 子进程退出(EOF/错误)时由读线程回调,这里发 pty_exit 帧
@@ -1670,7 +1788,7 @@ void ThreadMain(Config cfg, VelFn vel, CommandFn command)
                 std::string line = buf.substr(0, pos);
                 buf.erase(0, pos + 1);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (!line.empty()) HandleLine(fd, line, vel, command, nav);
+                if (!line.empty()) HandleLine(fd, line, vel, command, nav, &saw_welcome);
             }
             if (buf.size() > 262144)
             {
@@ -1680,8 +1798,16 @@ void ThreadMain(Config cfg, VelFn vel, CommandFn command)
             }
 
             const auto now = Clock::now();
+            if (!hello_sent && (saw_welcome || now - connected_at > std::chrono::seconds(5)))
+            {
+                if (!SendLineLocked(fd, HelloFrame(cfg))) { alive = false; break; }
+                hello_sent = true;
+                g_connected.store(true);
+                ConnLog(saw_welcome ? "welcome 已收到,hello 已发送"
+                                    : "5s 未收到 welcome,兼容模式发送 hello");
+            }
             RefreshRemoteActive();   // 每 200ms 复核: 平台停发 teleop 超 800ms 即释放控制权
-            if (now >= next_telem)
+            if (hello_sent && now >= next_telem)
             {
                 if (!SendLineLocked(fd, TelemetryFrame())) { alive = false; break; }
                 next_telem = now + std::chrono::milliseconds(200);  // 5Hz
@@ -1792,6 +1918,39 @@ void UpdatePose(const std::vector<float> &data)
     {
         g_x = data[0]; g_y = data[1]; g_yaw = data[3];
         g_vx = data[4]; g_vy = data[5];
+    }
+}
+
+// 导航系位姿(履带车): 平台遥测统一走导航系, 与 /navigation_origin + 航点同系。
+// 这样 cloud(点云) 与 platform 的换算只剩一次 nav_origin 变换, 不会再出现
+// "位置对、朝向差 90°" 的混搭。
+void UpdateNavPose(double x, double y, double z, double yaw)
+{
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw)) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_x = x; g_y = y; g_yaw = yaw;
+    // 同步刷新原始里程计帧里的位置部分, 保证 extra.pose 与顶层一致
+    if (g_pose_n >= 4)
+    {
+        g_pose[0] = static_cast<float>(x);
+        g_pose[1] = static_cast<float>(y);
+        g_pose[2] = static_cast<float>(z);
+        g_pose[3] = static_cast<float>(yaw);
+    }
+}
+
+// 只刷新速度: 速度在 world/nav 两系里只差一个旋转, 平台只用模长判 moving,
+// 因此 twist 直接沿用里程计值即可, 不必换算。
+void UpdateVelocity(double vx, double vy, double yaw_rate)
+{
+    if (!std::isfinite(vx) || !std::isfinite(vy)) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_vx = vx; g_vy = vy;
+    if (g_pose_n >= 7)
+    {
+        g_pose[4] = static_cast<float>(vx);
+        g_pose[5] = static_cast<float>(vy);
+        g_pose[6] = static_cast<float>(yaw_rate);
     }
 }
 
@@ -1930,6 +2089,328 @@ bool SetPlatformTarget(const std::string &host0, int port, std::string *error)
     }
     g_force_reconnect.store(true);
     ConnLog("平台参数已更新 " + host0 + ":" + std::to_string(port) + ",准备重连");
+    return true;
+}
+
+// ============================================================================
+// v2.4 协议对齐新增能力
+// ============================================================================
+
+// ---------------------------------------------------------------- ROS 订阅流
+// 每个 sub_id 起一个 `ros2 topic echo` 常驻子进程，读到一行就发一个 ros_msg 帧。
+// 平台 bridge._on_ros_msg 只认 text 字段(YAML 原文)，于是这里原样转发。
+namespace
+{
+struct RosSub
+{
+    std::string sub_id;
+    std::string topic;
+    pid_t       pid = -1;
+    int         seq = 0;
+    std::atomic<bool> stop{false};
+    std::thread th;
+};
+
+std::mutex                 g_rossub_mu;
+std::map<std::string, std::shared_ptr<RosSub>> g_rossubs;
+
+// 单行 ros_msg 上行；与 SendBriefingProgress 同一把发送锁
+void SendRosMsg(const std::string &sub_id, const std::string &topic,
+                int seq, const std::string &text)
+{
+    if (!g_connected.load()) return;
+    std::string f = "{\"type\":\"ros_msg\",\"id\":\"" + JsonEscape(sub_id)
+        + "\",\"topic\":\"" + JsonEscape(topic) + "\",\"seq\":" + std::to_string(seq)
+        + ",\"text\":\"" + JsonEscape(text) + "\"}";
+    std::lock_guard<std::mutex> lk(g_send_mu);
+    const int fd = g_send_fd.load();
+    if (fd >= 0) SendLine(fd, f);
+}
+// 视频预设期望通道集合（preset_sync 记录，供 whip_start 校验/关闭）
+std::mutex              g_preset_mu;
+std::vector<std::string> g_preset_streams;
+}  // namespace
+
+bool RosSubStart(const std::string &sub_id, const std::string &topic,
+                 const std::string &type, std::string *error)
+{
+    if (sub_id.empty())
+    {
+        if (error) *error = "sub_id 为空";
+        return false;
+    }
+    if (!brain_proxy::ValidateRosName(topic))
+    {
+        if (error) *error = "topic 不是合法 ROS 话题名";
+        return false;
+    }
+    RosSubStop(sub_id);
+
+    auto sub = std::make_shared<RosSub>();
+    sub->sub_id = sub_id;
+    sub->topic  = topic;
+
+    // ros2 topic echo 走 pipe，逐行可读；--no-arr 避免大数组刷屏
+    std::string echo = "ros2 topic echo " + topic;
+    if (!type.empty()) echo += " " + type;
+    echo += " --no-arr 2>/dev/null";
+
+    const std::string cmd =
+        "bash -c " + brain_proxy::ShellQuoteForShell(
+            brain_proxy::RosSetupPrefixForShell() + echo);
+
+    int fds[2];
+    if (pipe(fds) != 0)
+    {
+        if (error) *error = "创建管道失败";
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid < 0)
+    {
+        close(fds[0]); close(fds[1]);
+        if (error) *error = "fork 失败";
+        return false;
+    }
+    if (pid == 0)
+    {
+        // 子进程：自成进程组，父进程才能用 kill(-pid) 一次性带走整棵进程树。
+        // ⚠ 缺这一步时 kill(-pid) 会命中不存在的进程组（静默失败），
+        // 只剩 kill(pid) 杀到外层 sh，真正的 ros2(bash->python3) 变孤儿，
+        // 只能靠读端关闭触发 SIGPIPE 偶然退出 —— 实测残留不稳定。
+        setpgid(0, 0);
+        // 子进程：stdout 接到管道写端
+        ::close(fds[0]);
+        dup2(fds[1], STDOUT_FILENO);
+        ::close(fds[1]);
+        execl("/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char *>(nullptr));
+        _exit(127);
+    }
+    // 父进程侧也设一次，避免与子进程的 setpgid 竞争（标准 double-setpgid 写法）
+    setpgid(pid, pid);
+    ::close(fds[1]);
+    sub->pid = pid;
+
+    // 读线程：一次读到一行就上行一条
+    RosSub *raw = sub.get();
+    const int rd = fds[0];
+    sub->th = std::thread([raw, rd]() {
+        std::string buf;
+        char chunk[4096];
+        std::string pending;
+        while (!raw->stop.load())
+        {
+            const ssize_t n = ::read(rd, chunk, sizeof(chunk));
+            if (n <= 0) break;
+            pending.append(chunk, static_cast<size_t>(n));
+            size_t pos;
+            while ((pos = pending.find('\n')) != std::string::npos)
+            {
+                std::string line = pending.substr(0, pos);
+                pending.erase(0, pos + 1);
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+                    line.pop_back();
+                if (line.empty() || line == "---") continue;
+                if (line.size() > 16384) line.resize(16384);
+                SendRosMsg(raw->sub_id, raw->topic, ++raw->seq, line);
+            }
+        }
+        ::close(rd);
+    });
+
+    {
+        std::lock_guard<std::mutex> lk(g_rossub_mu);
+        g_rossubs[sub_id] = sub;
+    }
+    ConnLog("ros_sub 启动 " + sub_id + " -> " + topic);
+    return true;
+}
+
+void RosSubStop(const std::string &sub_id)
+{
+    std::shared_ptr<RosSub> sub;
+    {
+        std::lock_guard<std::mutex> lk(g_rossub_mu);
+        const auto it = g_rossubs.find(sub_id);
+        if (it == g_rossubs.end()) return;
+        sub = it->second;
+        g_rossubs.erase(it);
+    }
+    sub->stop.store(true);
+    if (sub->pid > 0)
+    {
+        // 杀整个进程组：ros2 是 setup.bash 里的函数，sh -c 会再派生。
+        // 子进程已在 fork 后 setpgid(0,0)，故 -pid 才是真正的进程组。
+        // 先 SIGTERM 让 ros2 优雅退出并把 SIGPIPE 传给下游，再 SIGKILL 兜底。
+        kill(-sub->pid, SIGTERM);
+        kill(sub->pid, SIGTERM);
+        for (int i = 0; i < 10; ++i)
+        {
+            if (kill(-sub->pid, 0) != 0) break;   // 组已空
+            usleep(20 * 1000);                    // 20ms × 10 = 最多 200ms
+        }
+        kill(-sub->pid, SIGKILL);
+        kill(sub->pid, SIGKILL);
+    }
+    if (sub->th.joinable()) sub->th.detach();
+    ConnLog("ros_sub 停止 " + sub_id);
+}
+
+void RosSubStopAll()
+{
+    std::vector<std::string> ids;
+    {
+        std::lock_guard<std::mutex> lk(g_rossub_mu);
+        for (const auto &kv : g_rossubs) ids.push_back(kv.first);
+    }
+    for (const auto &id : ids) RosSubStop(id);
+}
+
+// ---------------------------------------------------------------- 音量
+// 本机音频输出用 ALSA。card0(ES8323) 实际控制喇叭音量的是 Output 1 / Output 2
+// (Playback 0-33)，PCM(0-192) 只是 I2S 主音量，单独调它听感几乎无变化。
+// 因此音量读写同时作用于 PCM + Output 1 + Output 2；静音走 Speaker 开关。
+// ⚠ 曾用 -M(mapped) 调 PCM：本机 PCM 无 dB 映射时 sget 失败，故 sset/sget 分策略。
+namespace
+{
+const char *kVolumeControls[] = {"PCM", "Output 1", "Output 2"};
+const char *kMuteSwitch = "Speaker";
+
+// 跑 amixer 并抓输出（简单封装，避免依赖 shell 解析）
+std::string Amixer(const std::string &args, bool *ok)
+{
+    const std::string cmd = "amixer " + args + " 2>/dev/null";
+    FILE *fp = popen(cmd.c_str(), "r");
+    if (fp == nullptr)
+    {
+        if (ok) *ok = false;
+        return std::string();
+    }
+    std::string out;
+    char buf[1024];
+    while (fgets(buf, sizeof(buf), fp) != nullptr) out += buf;
+    const int rc = pclose(fp);
+    if (ok) *ok = (rc == 0);
+    return out;
+}
+}  // namespace
+
+// 从 amixer sget 输出中解析百分比；无音量能力的控件（如开关）返回 -1。
+int ParsePercent(const std::string &out)
+{
+    const size_t p = out.find('[');
+    if (p == std::string::npos) return -1;
+    const size_t q = out.find('%', p);
+    if (q == std::string::npos) return -1;
+    return std::atoi(out.substr(p + 1, q - p - 1).c_str());
+}
+
+std::string AudioVolumeJson()
+{
+    // 以 Output 1 为主（真正决定喇叭响度），回退 PCM
+    int percent = -1;
+    for (const char *ctl : kVolumeControls)
+    {
+        bool ok = false;
+        const std::string out = Amixer(std::string("-M -c 0 sget \"") + ctl + "\"", &ok);
+        if (!ok) continue;
+        const int v = ParsePercent(out);
+        if (v >= 0) { percent = v; break; }
+    }
+    if (percent < 0) percent = 0;
+
+    bool mute = false;
+    {
+        bool ok = false;
+        const std::string out = Amixer(std::string("-c 0 sget ") + kMuteSwitch, &ok);
+        if (ok && out.find("[off]") != std::string::npos) mute = true;
+    }
+    return std::string("{\"percent\":") + std::to_string(percent)
+        + ",\"mute\":" + (mute ? "true" : "false")
+        + ",\"control\":\"" + kVolumeControls[1] + "\"}";
+}
+
+bool SetAudioVolume(const std::string &percent, const std::string &mute,
+                    std::string *error)
+{
+    if (!percent.empty())
+    {
+        const int v = std::atoi(percent.c_str());
+        if (v < 0 || v > 100)
+        {
+            if (error) *error = "percent 必须在 0~100";
+            return false;
+        }
+        // 逐个控件写；任一成功即算通过（部分控件可能无 dB 映射）
+        bool any_ok = false;
+        for (const char *ctl : kVolumeControls)
+        {
+            bool ok = false;
+            Amixer(std::string("-M -c 0 sset \"") + ctl + "\" " + std::to_string(v) + "%", &ok);
+            if (ok) any_ok = true;
+        }
+        if (!any_ok)
+        {
+            if (error) *error = "amixer 设置音量失败";
+            return false;
+        }
+    }
+    if (!mute.empty())
+    {
+        const bool off = (mute == "1" || mute == "true" || mute == "on");
+        bool ok = false;
+        Amixer(std::string("-c 0 sset ") + kMuteSwitch + " " + (off ? "mute" : "unmute"), &ok);
+        if (!ok)
+        {
+            if (error) *error = "amixer 设置静音失败";
+            return false;
+        }
+    }
+    return true;
+}
+
+// -------------------------------------------------------------- 任务取消播报
+void VoiceCancelAnnounce()
+{
+    // 先中断当前播放，再本地合成播报（平台不下发语音内容）
+    std::thread([]() {
+        if (voice_bridge::stop) voice_bridge::stop();
+        if (voice_bridge::speak) voice_bridge::speak("cancel", "平台任务已取消");
+    }).detach();
+}
+
+// -------------------------------------------------------------- 视频预设同步
+bool ApplyVideoPresets(const std::string &streams_raw, int *applied,
+                       std::string *error)
+{
+    // streams: [{stream,label,codec,resolution,fps,bitrate}, ...]
+    // 只取 stream 名做「期望通道集合」；真正的 WHIP 地址由 whip_start 下发，
+    // 这里负责记录期望集合并关闭不再需要的通道。
+    std::vector<std::string> want;
+    size_t pos = 0;
+    while ((pos = streams_raw.find("\"stream\"", pos)) != std::string::npos)
+    {
+        const size_t colon = streams_raw.find(':', pos);
+        if (colon == std::string::npos) break;
+        const size_t q1 = streams_raw.find('"', colon);
+        if (q1 == std::string::npos) break;
+        const size_t q2 = streams_raw.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        std::string name = streams_raw.substr(q1 + 1, q2 - q1 - 1);
+        if (!name.empty()) want.push_back(name);
+        pos = q2 + 1;
+    }
+
+    std::lock_guard<std::mutex> lk(g_preset_mu);
+    // 关闭不在新集合里的通道
+    for (const auto &old : g_preset_streams)
+    {
+        if (std::find(want.begin(), want.end(), old) == want.end())
+            whip_stream::Close(old);
+    }
+    g_preset_streams = want;
+    if (applied) *applied = static_cast<int>(want.size());
+    ConnLog("preset_sync 应用 " + std::to_string(want.size()) + " 路");
     return true;
 }
 

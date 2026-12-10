@@ -686,12 +686,13 @@ function renderStatus() {
                 : '近场保护：未启用';
             const navText = {
                 arrival_reapproach: '停车后偏移，正在安全重新接近目标',
-                detouring: '正沿临时路线绕过障碍', recovering_turn: '正在安全转向脱困',
+                detouring: '正沿临时路线绕过障碍', recovering_turn: '正在沿临时绕行路线转向',
                 recovering_reverse: '后方已确认空闲，正在短距退让',
                 recovery_reverse_start: '准备短距退让', recovery_reverse_complete: '退让完成，重新规划',
                 recovery_waiting_replan: '已停速，等待重新规划', recovery_route_changed: '通路变化，已停速重规划',
                 recovery_no_route_or_certified_rear: '暂未找到绕行通路，后方不满足安全退让条件',
                 recovery_route_complete: '绕行阶段完成，继续前往原目标',
+                recovery_rejoining: '通路已恢复，正在稳定返回正常行驶', recovery_rejoined: '已退出绕行，继续原航点',
                 waiting_clearance: '已停速，等待安全通路', goal_adjusted: '目标已回退或侧移到自由区域',
                 driving_adjusted: '正驶向修正目标', adjusted_arrival: '已到达安全修正目标',
                 blocked: '受阻，任务不继续', driving: '局部安全导航中', arrived: '已到达原目标',
@@ -700,7 +701,7 @@ function renderStatus() {
             }[st.navigation_state] || '';
             for (const [code, label] of Object.entries({
                 recovery_time_budget_exhausted: '累计恢复时间达到上限',
-                recovery_episode_timeout: '本次脱困超时',
+                recovery_episode_timeout: '本次绕行恢复超时',
                 recovery_attempt_budget_exhausted: '恢复尝试次数达到上限',
                 recovery_stall_rounds_exhausted: '10轮无进展恢复已达到上限',
                 recovery_plan_budget_exhausted: '累计路径搜索次数达到上限',

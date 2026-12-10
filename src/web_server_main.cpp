@@ -2595,6 +2595,12 @@ public:
     void OnPc2(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
     {
         if (msg->header.frame_id != "hesai_lidar") return;
+        // 2026-12-08: 节流到 5Hz(200ms)。前端 3D 地图按注释本就期望 ~5Hz;
+        // 原先每帧(激光~10Hz)都发全量点云(单帧可达数MB),弱网下 512KB 缓冲
+        // 秒级塞满 -> close -> 前端重连风暴,严重啃 CPU 拖慢控制链路。
+        const double now_s = SteadyNow();
+        if (now_s - last_pub_s_ < kPubIntervalSec) return;
+        last_pub_s_ = now_s;
         const auto points = ReadJt16Points(*msg);
         std::vector<float> out;
         out.reserve(points.size() * 3);
@@ -2649,6 +2655,8 @@ private:
     double snap_ts_   = 0.0;
     double snap_mono_ = -1.0;
     int    frames_    = 0;
+    static constexpr double kPubIntervalSec = 0.20;  // 点云发布节流 5Hz
+    double last_pub_s_ = -1.0;
 
     static double SteadyNow()
     {
@@ -5776,6 +5784,12 @@ int main(int argc, char **argv)
             "/aft_mapped_to_init", qos,
             [cloud_buf](const nav_msgs::msg::Odometry::SharedPtr m) {
                 cloud_buf->OnOdom(m);
+                // 履带车没有 /rl_real/pose2d（0 发布者）。
+                // 这里只取 twist 的速度分量：位置与朝向交给 /lidar_data（导航系），
+                // 因为 /aft_mapped_to_init 的 position 是 SLAM world 系，
+                // 而四元数算出的 yaw 实测落在导航系（雷达 90° 外参），同一帧内部就混搭。
+                const auto &v = m->twist.twist;
+                platform_bridge::UpdateVelocity(v.linear.x, v.linear.y, v.angular.z);
             }));
 
         mission_bridge::get_cloud_bin = [cloud_buf]() { return cloud_buf->GetBin(); };
@@ -5794,6 +5808,9 @@ int main(int argc, char **argv)
             "/lidar_data", rclcpp::QoS(rclcpp::KeepLast(1)).best_effort(),
             [nav_pose_buf](const ros2_tools::msg::LidarPose::SharedPtr m) {
                 nav_pose_buf->OnPose(m);
+                // 履带车遥测位置统一走导航系: 与 /navigation_origin、平台 nav_origin
+                // 以及下发航点同一坐标系, 平台只需一次 nav→world 换算即可对齐点云。
+                platform_bridge::UpdateNavPose(m->x, m->y, m->z, m->yaw);
             }));
         mission_bridge::get_slam_pose = [nav_pose_buf]() { return nav_pose_buf->Json(); };
 

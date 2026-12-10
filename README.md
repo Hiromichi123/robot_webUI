@@ -191,10 +191,19 @@ the health monitor. A restart creates a new navigation coordinate session.
 
 
 ### JT16 避障参数页
-避障页提供44项导航与感知参数，使用 scripts/jt16_avoidance_config.py 的统一契约。
+避障页提供53项导航与感知参数，使用 scripts/jt16_avoidance_config.py 的统一契约。
 保存文件为 ~/.config/robodog/jt16_navigation.json，与旧机器狗配置分开。
 保存不会改变当前运行值；“应用已保存参数”先结束任务并解除底盘使能，再重启
 jxg-jt16-navigation.service，SLAM与地图录制保持运行。应用会重建导航原点；已保存航点按当前导航坐标直接使用，不要求重新确认。
 运行栏展示当前服务启动快照，并核对服务 InvocationID 和两个导航、一个感知进程。
 部署时同步 scripts/slam_control.py 至 /usr/local/lib/jxg/slam_control.py，
 同步 deploy/jt16/navigation_preview.launch.py 至 ~/jt16_ws/，编译并部署两个导航/感知可执行文件。
+
+
+### JT16 平面高度约束
+当前平面底盘的 Point-LIO 启用 mapping.fixed_lidar_height_enabled，
+mapping.fixed_lidar_height_m=0.5。雷达与IMU外参平移为零，因此滤波状态Z=0.5m、
+垂直速度=0；每次预测及雷达/IMU更新后同时投影状态与Z协方差。
+里程计、TF、点云和内部地图使用同一约束，不依靠网页隐藏高度。
+源码补丁为 deploy/jt16/pointlio_fixed_height.patch，应用到 ~/ros2_ws/src/Point-LIO 后重新编译。
+当前避障按车体高度计算，地面基准0m，障碍范围0.1～0.9m，即雷达平面上下各0.4m。

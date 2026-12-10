@@ -40,6 +40,10 @@
 #include <gst/sdp/sdp.h>
 #include <gst/webrtc/webrtc.h>
 
+#ifdef JXG_HAVE_CURL
+#include <curl/curl.h>
+#endif
+
 namespace whip_stream
 {
 namespace
@@ -79,12 +83,20 @@ std::string Trim(const std::string &text)
     return text.substr(b, e - b + 1);
 }
 
+bool IsHttpsUrl(const std::string &raw)
+{
+    return raw.rfind("https://", 0) == 0;
+}
+
 bool ParseHttpUrl(const std::string &raw, Url *out, std::string *error)
 {
-    const std::string prefix = "http://";
+    // v2.3 §12.6 的 whip_start.url 可能是 https://<平台域>/api/robot/whip/...；
+    // 这里同时接受 http/https，https 由 libcurl 发送。
+    const bool https = IsHttpsUrl(raw);
+    const std::string prefix = https ? "https://" : "http://";
     if (raw.size() <= prefix.size() || raw.compare(0, prefix.size(), prefix) != 0)
     {
-        if (error) *error = "WHIP 地址必须是 http:// 地址";
+        if (error) *error = "WHIP 地址必须是 http:// 或 https:// 地址";
         return false;
     }
     const std::string rest = raw.substr(prefix.size());
@@ -95,7 +107,7 @@ bool ParseHttpUrl(const std::string &raw, Url *out, std::string *error)
     if (colon == std::string::npos)
     {
         out->host = authority;
-        out->port = "80";
+        out->port = https ? "443" : "80";
     }
     else
     {
@@ -112,14 +124,16 @@ bool ParseHttpUrl(const std::string &raw, Url *out, std::string *error)
 
 std::string BaseOf(const std::string &raw)
 {
-    const size_t pos = raw.find('/', 7);   // 跳过 http://
+    const size_t scheme = raw.find("://");
+    const size_t pos = scheme == std::string::npos ? std::string::npos : raw.find('/', scheme + 3);
     return pos == std::string::npos ? raw : raw.substr(0, pos);
 }
 
 std::string ResolveLocation(const std::string &base, const std::string &location)
 {
     if (location.empty()) return std::string();
-    if (location.compare(0, 7, "http://") == 0) return location;
+    if (location.compare(0, 7, "http://") == 0 || location.compare(0, 8, "https://") == 0)
+        return location;
     if (location[0] == '/') return base + location;
     return base + "/" + location;
 }
@@ -136,10 +150,111 @@ bool SendAll(int fd, const std::string &data)
     return true;
 }
 
+#ifdef JXG_HAVE_CURL
+size_t CurlWriteCb(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    const size_t n = size * nmemb;
+    static_cast<std::string *>(userdata)->append(ptr, n);
+    return n;
+}
+
+size_t CurlHeaderCb(char *buffer, size_t size, size_t nmemb, void *userdata)
+{
+    auto *headers = static_cast<std::map<std::string, std::string> *>(userdata);
+    const size_t n = size * nmemb;
+    const std::string line(buffer, n);
+    const size_t colon = line.find(':');
+    if (colon != std::string::npos)
+    {
+        std::string key = Trim(line.substr(0, colon));
+        std::transform(key.begin(), key.end(), key.begin(),
+                       [](unsigned char c) { return char(std::tolower(c)); });
+        (*headers)[key] = Trim(line.substr(colon + 1));
+    }
+    return n;
+}
+
+// https 走 libcurl：SDP POST / DELETE 与非 trickle 语义和自制 http 客户端一致。
+bool HttpOnceHttps(const std::string &method, const std::string &raw_url,
+                   const std::string &body, const std::string &token,
+                   int timeout_ms, HttpResponse *out, std::string *error)
+{
+    CURL *h = curl_easy_init();
+    if (!h)
+    {
+        if (error) *error = "无法初始化 libcurl";
+        return false;
+    }
+    std::string resp_body;
+    std::map<std::string, std::string> headers;
+    struct curl_slist *hdrs = nullptr;
+    hdrs = curl_slist_append(hdrs, "Accept: application/sdp");
+    const std::string auth = token.empty() ? std::string() : ("X-Robot-Token: " + token);
+    if (!auth.empty()) hdrs = curl_slist_append(hdrs, auth.c_str());
+    if (method == "POST") hdrs = curl_slist_append(hdrs, "Content-Type: application/sdp");
+
+    curl_easy_setopt(h, CURLOPT_URL, raw_url.c_str());
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, 4000L);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, static_cast<long>(timeout_ms));
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, CurlWriteCb);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, &resp_body);
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, CurlHeaderCb);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, &headers);
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(h, CURLOPT_USERAGENT, "jxg-whip/1.0");
+    if (method == "POST")
+    {
+        curl_easy_setopt(h, CURLOPT_POST, 1L);
+        curl_easy_setopt(h, CURLOPT_POSTFIELDS, body.data());
+        curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    }
+    else if (method == "DELETE")
+    {
+        curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, "DELETE");
+    }
+    CURLcode rc = curl_easy_perform(h);
+    // 内网自签证书场景由 JXG_WHIP_INSECURE=1 显式放行，默认仍校验证书。
+    if (rc == CURLE_PEER_FAILED_VERIFICATION)
+    {
+        const char *insecure = std::getenv("JXG_WHIP_INSECURE");
+        if (insecure && insecure[0] == '1')
+        {
+            curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
+            curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
+            rc = curl_easy_perform(h);
+        }
+    }
+    long code = 0;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(h);
+    if (rc != CURLE_OK)
+    {
+        if (error) *error = std::string("WHIP HTTPS 请求失败: ") + curl_easy_strerror(rc);
+        return false;
+    }
+    out->status = static_cast<int>(code);
+    out->body = std::move(resp_body);
+    out->headers = std::move(headers);
+    return true;
+}
+#endif
+
 bool HttpOnce(const std::string &method, const std::string &raw_url,
               const std::string &body, const std::string &token,
               int timeout_ms, HttpResponse *out, std::string *error)
 {
+    if (IsHttpsUrl(raw_url))
+    {
+#ifdef JXG_HAVE_CURL
+        return HttpOnceHttps(method, raw_url, body, token, timeout_ms, out, error);
+#else
+        if (error) *error = "当前构建不支持 https WHIP 地址（缺少 libcurl）";
+        return false;
+#endif
+    }
     Url url;
     if (!ParseHttpUrl(raw_url, &url, error)) return false;
 

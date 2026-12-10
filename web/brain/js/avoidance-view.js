@@ -184,6 +184,7 @@ export class AvoidanceClient {
     if(c && c.hard_margin>c.margin)return '硬保护距离不得大于期望缓冲间距。';
     const p=this.draft?.perception;
     if(this.doc?.backend==='jt16' && p) {
+      if(!(c.heading_stop_deg<c.heading_start_deg && c.heading_start_deg<=c.turn_in_place_angle_deg))return '停止纠偏角度须小于开始角度，开始角度不得超过原地转向门槛。';
       if(!(p.floor_tolerance<p.obstacle_min_height && p.obstacle_min_height<p.obstacle_max_height))return '地面容差、最低障碍、最高障碍须递增。';
       if(!(p.max_pose_gap_s<=p.max_observation_age_s && p.max_observation_age_s<=c.map_timeout_s))return '位姿插值间隔≤观测年龄≤地图超时。';
       if(p.max_range_m>p.width*p.resolution/2-p.resolution)return '感知距离超出栅格范围。';
